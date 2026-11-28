@@ -62,44 +62,73 @@ type_text() {
     [[ $(xdotool getactivewindow) == "$wid" ]]
     xdotool type --clearmodifiers --delay 75 "$1"
 }
-scene() { settle; sleep "$1"; }
+# Verify the rendered UI, not just the existence of the native window. OCR
+# operates on the same private display captured by the video recorder.
+scene() {
+    local dwell=$1 text expected matched attempt
+    shift
+    settle
+    for ((attempt=0; attempt<8; attempt++)); do
+        ffmpeg -hide_banner -loglevel error -y -filter_threads 1 -f x11grab -draw_mouse 0 \
+            -video_size 720x420 -i "$DISPLAY" -frames:v 1 \
+            -vf 'scale=1440:840:flags=lanczos' "$root/check.png"
+        text=$(OMP_THREAD_LIMIT=1 tesseract "$root/check.png" stdout -l eng+jpn --psm 11 2>/dev/null | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')
+        matched=true
+        for expected in "$@"; do
+            if [[ "$text" != *"$expected"* ]]; then
+                matched=false
+                break
+            fi
+        done
+        if "$matched"; then
+            sleep "$dwell"
+            return
+        fi
+        sleep .3
+    done
+    printf 'Scene missing visible text: %s\nOCR: %s\n' "$*" "$text" >&2
+    return 1
+}
 show() { shun show; focus; settle; }
 
 focus
-settle
+scene 0 noteseditor notesexport
 ffmpeg -hide_banner -loglevel error -f x11grab -framerate 10 -video_size 720x420 \
-    -i "$DISPLAY" -an -c:v ffv1 -t 60 "$root/record.mkv" &
+    -i "$DISPLAY" -an -c:v ffv1 "$root/record.mkv" &
 recorder=$!
 sleep 1
 type_text ntes
-scene 2
+scene 2 ntes noteseditor notesexport
 key ctrl+n
-scene 1
+scene 1 ntes noteseditor notesexport
 key ctrl+p Tab
-scene 2
+scene 2 noteseditor daily.md history design.md
 key ctrl+e
-scene 1
+scene 1 noteseditor daily.md
 key ctrl+u
 type_text d
-scene 2
+scene 2 noteseditor design.md draft.md
 show
 type_text gijiroku
-scene 2
+scene 2 gijiroku 議事録
 key ctrl+shift+p
-scene 3
+scene 3 議事録 meetingnotes demochecklist
 show
 type_text /theme
-settle
+scene 0 /theme current:
 key Tab
-settle
+scene 0 /theme catppuccin
 type_text nord
-scene 2
+scene 2 /theme nord
 # Return only on the slash-command selection; never confirm an application.
 key Return
 sleep .5
 show
+type_text /theme
+scene 0 /theme current:nord
+show
 type_text ntes
-scene 2
+scene 2 ntes noteseditor notesexport
 kill -INT "$recorder"
 wait "$recorder" || [[ $? == 255 ]]
 ffmpeg -hide_banner -loglevel error -filter_threads 1 -i "$root/record.mkv" -vf 'palettegen=stats_mode=diff' "$root/palette.png"

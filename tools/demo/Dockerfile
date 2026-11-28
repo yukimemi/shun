@@ -14,7 +14,7 @@ FROM debian:bookworm-slim
 RUN apt-get update && apt-get install -y --no-install-recommends \
     libwebkit2gtk-4.1-0 libayatana-appindicator3-1 librsvg2-2 libssl3 \
     xvfb xauth x11-utils x11-apps x11-xserver-utils openbox dbus-x11 xdotool ffmpeg \
-    fonts-dejavu-core fonts-noto-cjk \
+    fonts-dejavu-core fonts-noto-cjk tesseract-ocr tesseract-ocr-eng tesseract-ocr-jpn \
     && rm -rf /var/lib/apt/lists/* /usr/share/applications /usr/local/share/applications \
     && useradd -m demo && mkdir /result && chown demo:demo /result
 COPY --from=build /src/src-tauri/target/debug/shun /usr/local/bin/shun
