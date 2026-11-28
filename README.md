@@ -20,6 +20,8 @@
   <img src="https://github.com/yukimemi/shun/releases/download/v1.1.1/shun.gif" alt="shun demo" width="640" />
 </div>
 
+To record the current native UI from source, see [reproducing the demo](tools/demo/README.md).
+
 ## Features
 
 - **Instant popup** — global hotkey brings up the launcher anywhere; appears on cursor's monitor by default, or fixed to `"primary"` / index via `monitor` config
