@@ -12,7 +12,7 @@ let child;
 let interrupted = false;
 let temp;
 let containerCreated = false;
-let imageBuilt = false;
+let imageBuildStarted = false;
 
 function docker(...args) {
   if (interrupted) throw new Error('Recording interrupted');
@@ -48,8 +48,8 @@ try {
   if (info.status !== 0 || info.stdout.trim() !== 'linux') {
     throw new Error('A running Linux Docker engine is required; no host recording is attempted.');
   }
+  imageBuildStarted = true;
   await docker('build', '-f', 'tools/demo/Dockerfile', '-t', name, '.');
-  imageBuilt = true;
   containerCreated = true;
   await docker('run', '--name', name, '--init', '--network', 'none', '--cap-drop', 'ALL',
     '--security-opt', 'no-new-privileges', '--shm-size', '256m',
@@ -75,7 +75,7 @@ try {
   process.exitCode = 1;
 } finally {
   if (containerCreated) spawnSync('docker', ['rm', '-f', name], { stdio: 'inherit' });
-  if (imageBuilt) spawnSync('docker', ['image', 'rm', name], { stdio: 'inherit' });
+  if (imageBuildStarted) spawnSync('docker', ['image', 'rm', name], { stdio: 'inherit' });
   if (temp) await rm(temp, { recursive: true, force: true });
   process.off('SIGINT', stop);
   process.off('SIGTERM', stop);
