@@ -18,7 +18,8 @@
     "test:rust": "cargo test --manifest-path src-tauri/Cargo.toml",
     "test:all": "npm test && npm run test:rust",
     "lint": "npm run check && npm run clippy",
-    "tauri": "tauri"
+    "tauri": "tauri",
+    "demo:record": "node tools/demo/record.mjs"
   },
   "license": "MIT",
   "dependencies": {

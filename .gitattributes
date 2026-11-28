@@ -1,2 +1,6 @@
 *.yml text eol=lf
 *.yaml text eol=lf
+tools/demo/*.sh text eol=lf
+tools/demo/*.mjs text eol=lf
+tools/demo/Dockerfile text eol=lf
+tools/demo/fixtures/** text eol=lf
