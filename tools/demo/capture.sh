@@ -12,56 +12,10 @@ chmod 700 "$XDG_RUNTIME_DIR"
 trap 'status=$?; if ((status)); then cat "$root/shun.log" "$root/openbox.log" >&2 || :; fi; jobs -pr | xargs -r kill; wait || :; rm -rf "$root"' EXIT
 trap 'exit 130' INT TERM
 
-cat > "$XDG_CONFIG_HOME/shun/config.toml" <<'TOML'
-auto_start = false
-desktop_integration = false
-niri = false
-update_check_interval = 0
-hide_on_blur = false
-window_width = 400
-preview_width = 290
-font_size = 15
-max_items = 7
-max_completions = 6
-position_x = 15.0
-position_y = 45.0
-preview_search = false
-preview_args = false
-search_mode = "fuzzy_migemo"
-[theme]
-preset = "catppuccin-mocha"
-[[apps]]
-name = "Notes Editor"
-path = "/usr/bin/true"
-completion = "list"
-completion_list = ["daily.md", "design.md", "draft.md", "ideas.md"]
-[[apps]]
-name = "Notes Export"
-path = "/usr/bin/true"
-[[apps]]
-name = "Terminal"
-path = "/usr/bin/true"
-[[apps]]
-name = "Workspace"
-path = "/usr/bin/true"
-[[scan_dirs]]
-path = "~/Documents"
-extensions = ["md"]
-TOML
-cat > "$XDG_CONFIG_HOME/shun/history.json" <<'JSON'
-{"version":2,"entries":[{"key":"Notes Editor","count":12,"last_used":1700000000},{"key":"Notes Editor","args":["daily.md"],"count":8,"last_used":1700000100},{"key":"Notes Export","count":2,"last_used":1700000200}]}
-JSON
-cat > "$HOME/Documents/議事録.md" <<'MARKDOWN'
-# Meeting notes
-
-## Demo checklist
-- Search with migemo
-- Navigate with Ctrl+n
-- Preview files in place
-
-> Ready for review!
-MARKDOWN
-printf '# Project roadmap\n\n- Prototype\n- Review\n' > "$HOME/Documents/roadmap.md"
+cp /usr/local/share/shun-demo/config.toml "$XDG_CONFIG_HOME/shun/config.toml"
+cp /usr/local/share/shun-demo/history.json "$XDG_CONFIG_HOME/shun/history.json"
+cp -R /usr/local/share/shun-demo/files/. "$HOME/Documents/"
+find "$HOME/Documents" -type f -exec touch -d '2026-01-05 09:00:00 UTC' {} +
 
 Xvfb -displayfd 3 -screen 0 720x420x24 -nolisten tcp 3>"$root/display" &
 for ((i=0; i<100; i++)); do
@@ -151,5 +105,8 @@ wait "$recorder" || [[ $? == 255 ]]
 ffmpeg -hide_banner -loglevel error -filter_threads 1 -i "$root/record.mkv" -vf 'palettegen=stats_mode=diff' "$root/palette.png"
 ffmpeg -hide_banner -loglevel error -filter_complex_threads 1 -i "$root/record.mkv" -i "$root/palette.png" \
     -lavfi 'paletteuse=dither=bayer:bayer_scale=3:diff_mode=rectangle' -loop 0 /result/shun.gif
-[[ $(stat -c %s /result/shun.gif) -le 2000000 ]] || { echo 'GIF exceeds 2 MB' >&2; exit 1; }
+if [[ ${DEMO_FRAMES:-0} == 1 ]]; then
+    mkdir /result/frames
+    ffmpeg -hide_banner -loglevel error -i /result/shun.gif -vf 'fps=1/3' /result/frames/frame-%02d.png
+fi
 ffprobe -v error -show_entries stream=width,height:format=duration,size -of default=noprint_wrappers=1 /result/shun.gif

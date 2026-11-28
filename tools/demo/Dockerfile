@@ -19,6 +19,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && useradd -m demo && mkdir /result && chown demo:demo /result
 COPY --from=build /src/src-tauri/target/debug/shun /usr/local/bin/shun
 COPY tools/demo/capture.sh /usr/local/bin/capture-demo
+COPY tools/demo/fixtures /usr/local/share/shun-demo
 USER demo
 ENV LANG=C.UTF-8 WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS=1
 

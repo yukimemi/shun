@@ -19,3 +19,5 @@
 !tools/
 !tools/demo/
 !tools/demo/capture.sh
+!tools/demo/fixtures/
+!tools/demo/fixtures/**
