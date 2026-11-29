@@ -6,7 +6,7 @@ From the repository root, run:
 npm run demo:record
 ```
 
-To export evenly spaced PNG review stills (one every three seconds at the README width of 640 px), per-scene screenshots and OCR logs, and optionally set a different size budget in decimal kilobytes:
+To export evenly spaced PNG review stills (one every second at the README width of 640 px), per-scene screenshots and OCR logs, and optionally set a different size budget in decimal kilobytes:
 
 ```sh
 npm run demo:record -- --frames demo-review --max-kb 2000

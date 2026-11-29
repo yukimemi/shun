@@ -156,6 +156,6 @@ ffmpeg -hide_banner -loglevel error -filter_threads 1 -i "$root/record.mkv" -vf 
 ffmpeg -hide_banner -loglevel error -filter_complex_threads 1 -i "$root/record.mkv" -i "$root/palette.png" \
     -lavfi 'paletteuse=dither=bayer:bayer_scale=3:diff_mode=rectangle' -loop 0 /result/shun.gif
 if [[ ${DEMO_FRAMES:-0} == 1 ]]; then
-    ffmpeg -hide_banner -loglevel error -i /result/shun.gif -vf 'fps=1/3,scale=640:-1:flags=lanczos' /result/frames/frame-%02d.png
+    ffmpeg -hide_banner -loglevel error -i /result/shun.gif -vf 'fps=1,scale=640:-1:flags=lanczos' /result/frames/frame-%02d.png
 fi
 ffprobe -v error -show_entries stream=width,height:format=duration,size -of default=noprint_wrappers=1 /result/shun.gif
