@@ -9,7 +9,22 @@ export XDG_STATE_HOME="$root/state" XDG_RUNTIME_DIR="$root/runtime"
 export XDG_DATA_DIRS=/usr/share GDK_BACKEND=x11 WEBKIT_DISABLE_DMABUF_RENDERER=1
 mkdir -p "$XDG_CONFIG_HOME/shun" "$XDG_DATA_HOME" "$XDG_CACHE_HOME" "$XDG_STATE_HOME" "$XDG_RUNTIME_DIR" "$HOME/Documents"
 chmod 700 "$XDG_RUNTIME_DIR"
-trap 'status=$?; if ((status)); then cat "$root/shun.log" "$root/openbox.log" >&2 || :; fi; jobs -pr | xargs -r kill; wait || :; rm -rf "$root"' EXIT
+mkdir -p /result/frames/scenes
+cleanup() {
+    local status=$?
+    if ((status)); then
+        if [[ -n ${DISPLAY:-} ]]; then
+            ffmpeg -hide_banner -loglevel error -y -f x11grab -draw_mouse 0 \
+                -video_size 720x420 -i "$DISPLAY" -frames:v 1 /result/frames/failure.png || :
+        fi
+        cat "$root/shun.log" "$root/openbox.log" >&2 || :
+    fi
+    jobs -pr | xargs -r kill
+    wait || :
+    cp "$root/"*.log /result/frames/ 2>/dev/null || :
+    rm -rf "$root"
+}
+trap cleanup EXIT
 trap 'exit 130' INT TERM
 
 cp /usr/local/share/shun-demo/config.toml "$XDG_CONFIG_HOME/shun/config.toml"
@@ -64,15 +79,21 @@ type_text() {
 }
 # Verify the rendered UI, not just the existence of the native window. OCR
 # operates on the same private display captured by the video recorder.
+scene_number=0
 scene() {
     local dwell=$1 text expected matched attempt
     shift
+    scene_number=$((scene_number+1))
+    local screenshot
+    printf -v screenshot '/result/frames/scenes/scene-%02d.png' "$scene_number"
     settle
     for ((attempt=0; attempt<8; attempt++)); do
         ffmpeg -hide_banner -loglevel error -y -filter_threads 1 -f x11grab -draw_mouse 0 \
             -video_size 720x420 -i "$DISPLAY" -frames:v 1 \
-            -vf 'scale=1440:840:flags=lanczos' "$root/check.png"
+            "$screenshot"
+        ffmpeg -hide_banner -loglevel error -y -filter_threads 1 -i "$screenshot" -vf 'scale=1440:840:flags=lanczos' "$root/check.png"
         text=$(OMP_THREAD_LIMIT=1 tesseract "$root/check.png" stdout -l eng+jpn --psm 11 2>/dev/null | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')
+        printf 'Scene %02d attempt %d: expected [%s], OCR [%s]\n' "$scene_number" "$((attempt+1))" "$*" "$text" | tee -a /result/frames/scenes/ocr.log
         matched=true
         for expected in "$@"; do
             if [[ "$text" != *"$expected"* ]]; then
@@ -135,7 +156,6 @@ ffmpeg -hide_banner -loglevel error -filter_threads 1 -i "$root/record.mkv" -vf 
 ffmpeg -hide_banner -loglevel error -filter_complex_threads 1 -i "$root/record.mkv" -i "$root/palette.png" \
     -lavfi 'paletteuse=dither=bayer:bayer_scale=3:diff_mode=rectangle' -loop 0 /result/shun.gif
 if [[ ${DEMO_FRAMES:-0} == 1 ]]; then
-    mkdir /result/frames
-    ffmpeg -hide_banner -loglevel error -i /result/shun.gif -vf 'fps=1/3' /result/frames/frame-%02d.png
+    ffmpeg -hide_banner -loglevel error -i /result/shun.gif -vf 'fps=1,scale=640:-1:flags=lanczos' /result/frames/frame-%02d.png
 fi
 ffprobe -v error -show_entries stream=width,height:format=duration,size -of default=noprint_wrappers=1 /result/shun.gif
