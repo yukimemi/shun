@@ -17,10 +17,10 @@
 </div>
 
 <div align="center">
-  <img src="https://github.com/yukimemi/shun/releases/download/v1.1.1/shun.gif" alt="shun demo" width="640" />
+  <img src="docs/demo/shun.gif" alt="shun demo" width="640" />
 </div>
 
-To record the current native UI from source, see [reproducing the demo](tools/demo/README.md).
+The demo is temporarily based on the v1.1.1 recording. To record the current native UI from source and replace it, see [reproducing the demo](tools/demo/README.md).
 
 ## Features
 
