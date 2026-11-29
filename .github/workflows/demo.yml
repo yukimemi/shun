@@ -1,0 +1,112 @@
+name: Record native demo
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/demo.yml'
+      - 'tools/demo/**'
+      - 'src/**'
+      - 'src-tauri/**'
+      - 'static/**'
+      - 'package*.json'
+      - 'svelte.config.js'
+      - 'vite.config.js'
+      - 'jsconfig.json'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: demo-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  record:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          persist-credentials: false
+
+      - name: Prepare recording evidence
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf demo-review demo-logs
+          rm -f docs/demo/shun.gif
+          mkdir -p demo-logs
+          {
+            echo "source_sha=$(git rev-parse HEAD)"
+            echo "run_id=$GITHUB_RUN_ID"
+            echo "run_attempt=$GITHUB_RUN_ATTEMPT"
+          } | tee demo-logs/provenance.txt
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          package-manager-cache: false
+
+      - name: Record isolated native launcher
+        shell: bash
+        run: |
+          set -euo pipefail
+          {
+            docker version
+            test "$(docker info --format '{{.OSType}}')" = linux
+            npm run demo:record -- --frames demo-review --max-kb 2000
+          } 2>&1 | tee demo-logs/record.log
+
+      - name: Install GIF verification tool
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg
+
+      - name: Verify recording metadata
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -s docs/demo/shun.gif
+          compgen -G 'demo-review/frame-*.png' >/dev/null
+          ffprobe -v error -count_frames -select_streams v:0 \
+            -show_entries stream=codec_name,width,height,nb_read_frames:format=duration,size \
+            -of json docs/demo/shun.gif | tee demo-logs/metadata.json
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+
+          metadata = json.loads(Path('demo-logs/metadata.json').read_text())
+          stream, = metadata['streams']
+          assert stream['codec_name'] == 'gif', stream
+          assert (stream['width'], stream['height']) == (720, 420), stream
+          assert int(stream['nb_read_frames']) > 1, stream
+          assert float(metadata['format']['duration']) > 0, metadata
+          size = Path('docs/demo/shun.gif').stat().st_size
+          assert 0 < size <= 2_000_000, size
+          assert size == int(metadata['format']['size']), metadata
+          PY
+
+      - name: Upload verified GIF
+        uses: actions/upload-artifact@v4
+        with:
+          name: shun-demo-${{ env.SOURCE_SHA }}-${{ github.run_attempt }}
+          path: docs/demo/shun.gif
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload recording diagnostics and review stills
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: shun-demo-review-${{ env.SOURCE_SHA }}-${{ github.run_attempt }}
+          path: |
+            demo-logs/
+            demo-review/
+          if-no-files-found: warn
+          retention-days: 14

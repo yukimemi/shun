@@ -27,3 +27,19 @@ Before accepting each scene, the recorder checks expected text in screenshots of
 The recorder captures 720×420 frames at 10 fps, generates a GIF palette from changed pixels and writes a looping GIF. It rejects empty output or output larger than the configurable `--max-kb` budget (default 2000 kB) and replaces `docs/demo/shun.gif` only after a successful recording. It removes the isolated container, image tag and temporary files even on ordinary failures or interruption; Docker may retain reusable image build layers. A Linux engine is mandatory, including when invoking the command on Windows; there is no fallback to recording the host desktop.
 
 Before publishing a regenerated GIF, review it at the README display width (640 px). Confirm each scene has visible results and selection, the history ghost and completion list are readable, the Japanese candidate and preview appear, and the final search uses the changed theme. Check for unintended notices, blank scenes or clipping. The recorder prints dimensions, duration and size. Reproducibility means consistent fixtures and scenario, not byte-identical GIFs across dependency versions or capture timing.
+
+## GitHub Actions recording
+
+The `Record native demo` workflow (`.github/workflows/demo.yml`) runs on pull requests changing the recorder or its build inputs. It can also be dispatched manually from the Actions tab after merge. It checks out the exact PR head or dispatch SHA and runs the same Docker recorder on `ubuntu-latest`, without host desktop access or personal configuration. Changes confined to `docs/demo/` do not trigger it.
+
+After publishing the PR, find the run for its branch and download the artifacts after it succeeds:
+
+```sh
+gh run list --workflow demo.yml --branch <branch>
+gh run view <run-id>
+gh run download <run-id> --dir demo-artifacts
+```
+
+The artifacts are named `shun-demo-<source-sha>-<run-attempt>` (verified GIF) and `shun-demo-review-<source-sha>-<run-attempt>` (review PNGs and logs). They expire after 14 days. The review artifact records the checked-out SHA, run ID and attempt in `demo-logs/provenance.txt`, the recorder output in `demo-logs/record.log`, and independently measured dimensions, duration, frame count and byte size in `demo-logs/metadata.json`. On failure, inspect the run logs and available diagnostics; the verified GIF artifact is not published.
+
+Confirm provenance matches the intended source revision, then inspect the animation and several review stills at 640 px width using the checklist above. Verify looping and the 720×420 dimensions, duration and 2,000,000-byte limit. Only after these checks, copy the downloaded `shun.gif` unchanged into `docs/demo/shun.gif` and submit it for review, recording the run ID, SHA and visual findings.
