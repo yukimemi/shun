@@ -62,6 +62,12 @@ jobs:
             npm run demo:record -- --frames demo-review --max-kb 2000
           } 2>&1 | tee demo-logs/record.log
 
+      - name: Install GIF verification tool
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg
+
       - name: Verify recording metadata
         shell: bash
         run: |
