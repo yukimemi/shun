@@ -21,6 +21,9 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      - name: Check Tauri compatibility
+        run: node tools/check-tauri-versions.mjs
+
       - name: Run frontend tests
         run: npm test
 

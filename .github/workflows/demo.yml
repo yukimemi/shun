@@ -5,6 +5,7 @@ on:
     paths:
       - '.github/workflows/demo.yml'
       - 'tools/demo/**'
+      - 'tools/check-tauri-versions.mjs'
       - 'src/**'
       - 'src-tauri/**'
       - 'static/**'
@@ -52,6 +53,9 @@ jobs:
           node-version: 24
           package-manager-cache: false
 
+      - name: Check Tauri compatibility
+        run: node tools/check-tauri-versions.mjs
+
       - name: Record isolated native launcher
         shell: bash
         run: |
@@ -91,14 +95,24 @@ jobs:
           assert 0 < size <= 2_000_000, size
           assert size == int(metadata['format']['size']), metadata
           PY
+          sha256sum docs/demo/shun.gif | tee demo-logs/gif.sha256
 
       - name: Upload verified GIF
+        id: gif
         uses: actions/upload-artifact@v4
         with:
           name: shun-demo-${{ env.SOURCE_SHA }}-${{ github.run_attempt }}
           path: docs/demo/shun.gif
           if-no-files-found: error
           retention-days: 14
+
+      - name: Record GIF artifact provenance
+        if: steps.gif.outcome == 'success'
+        env:
+          ARTIFACT_ID: ${{ steps.gif.outputs.artifact-id }}
+          ARTIFACT_DIGEST: ${{ steps.gif.outputs.artifact-digest }}
+        run: |
+          printf 'artifact_id=%s\nartifact_digest=%s\n' "$ARTIFACT_ID" "$ARTIFACT_DIGEST" | tee -a demo-logs/provenance.txt
 
       - name: Upload recording diagnostics and review stills
         if: always()

@@ -25,6 +25,12 @@
       "automerge": false
     },
     {
+      "description": "Keep core Tauri Rust and npm releases compatible",
+      "matchManagers": ["cargo", "npm"],
+      "matchPackageNames": ["tauri", "tauri-build", "@tauri-apps/api", "@tauri-apps/cli"],
+      "groupName": "Tauri core"
+    },
+    {
       "description": "Ignore webview2-com and windows-core — must stay in sync with Tauri's transitive versions",
       "matchManagers": ["cargo"],
       "matchPackageNames": ["webview2-com", "windows-core"],

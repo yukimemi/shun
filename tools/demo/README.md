@@ -6,7 +6,7 @@ From the repository root, run:
 npm run demo:record
 ```
 
-To export evenly spaced PNG review stills (one every three seconds) from the resulting GIF, and optionally set a different size budget in decimal kilobytes:
+To export evenly spaced PNG review stills (one every three seconds at the README width of 640 px), per-scene screenshots and OCR logs, and optionally set a different size budget in decimal kilobytes:
 
 ```sh
 npm run demo:record -- --frames demo-review --max-kb 2000
@@ -40,6 +40,6 @@ gh run view <run-id>
 gh run download <run-id> --dir demo-artifacts
 ```
 
-The artifacts are named `shun-demo-<source-sha>-<run-attempt>` (verified GIF) and `shun-demo-review-<source-sha>-<run-attempt>` (review PNGs and logs). They expire after 14 days. The review artifact records the checked-out SHA, run ID and attempt in `demo-logs/provenance.txt`, the recorder output in `demo-logs/record.log`, and independently measured dimensions, duration, frame count and byte size in `demo-logs/metadata.json`. On failure, inspect the run logs and available diagnostics; the verified GIF artifact is not published.
+The artifacts are named `shun-demo-<source-sha>-<run-attempt>` (verified GIF) and `shun-demo-review-<source-sha>-<run-attempt>` (review PNGs and logs). They expire after 14 days. The review artifact records the checked-out SHA, run ID, attempt, GIF artifact ID and artifact digest in `demo-logs/provenance.txt`, the recorder output in `demo-logs/record.log`, the GIF checksum in `demo-logs/gif.sha256`, and independently measured dimensions, duration, frame count and byte size in `demo-logs/metadata.json`. `demo-review/` contains GIF-derived stills, scene screenshots, OCR results and launcher logs. On failure, inspect the run logs and available diagnostics; the verified GIF artifact is not published.
 
-Confirm provenance matches the intended source revision, then inspect the animation and several review stills at 640 px width using the checklist above. Verify looping and the 720×420 dimensions, duration and 2,000,000-byte limit. Only after these checks, copy the downloaded `shun.gif` unchanged into `docs/demo/shun.gif` and submit it for review, recording the run ID, SHA and visual findings.
+Confirm provenance matches the intended source revision. Compare the artifact ID and digest with the run's artifact metadata (`gh api repos/{owner}/{repo}/actions/runs/<run-id>/artifacts`) and compare the downloaded GIF's SHA-256 with `gif.sha256`. Inspect the animation and review stills at 640 px width using the checklist above. Verify looping and the 720×420 dimensions, duration and 2,000,000-byte limit. Only after these checks, copy the downloaded `shun.gif` unchanged into `docs/demo/shun.gif` and submit it for review, recording the run ID, SHA and visual findings.

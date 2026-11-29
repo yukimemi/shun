@@ -13,6 +13,7 @@ let interrupted = false;
 let temp;
 let containerCreated = false;
 let imageBuildStarted = false;
+let frames;
 
 function docker(...args) {
   if (interrupted) throw new Error('Recording interrupted');
@@ -44,6 +45,7 @@ try {
     throw new Error('--max-kb must be a positive integer');
   }
   if (values.frames === '') throw new Error('--frames requires a directory');
+  frames = values.frames === undefined ? undefined : resolve(values.frames);
   const info = spawnSync('docker', ['info', '--format', '{{.OSType}}'], { encoding: 'utf8' });
   if (info.status !== 0 || info.stdout.trim() !== 'linux') {
     throw new Error('A running Linux Docker engine is required; no host recording is attempted.');
@@ -51,9 +53,23 @@ try {
   imageBuildStarted = true;
   await docker('build', '-f', 'tools/demo/Dockerfile', '-t', name, '.');
   containerCreated = true;
-  await docker('run', '--name', name, '--init', '--network', 'none', '--cap-drop', 'ALL',
-    '--security-opt', 'no-new-privileges', '--shm-size', '256m',
-    '-e', `DEMO_FRAMES=${values.frames === undefined ? 0 : 1}`, name);
+  let recorded = false;
+  try {
+    await docker('run', '--name', name, '--init', '--network', 'none', '--cap-drop', 'ALL',
+      '--security-opt', 'no-new-privileges', '--shm-size', '256m',
+      '-e', `DEMO_FRAMES=${frames === undefined ? 0 : 1}`, name);
+    recorded = true;
+  } finally {
+    if (frames !== undefined) {
+      await mkdir(frames, { recursive: true });
+      const copied = spawnSync('docker', ['cp', `${name}:/result/frames/.`, frames], { stdio: 'inherit' });
+      if (copied.status !== 0) {
+        console.error('Could not retrieve recorder diagnostics');
+        if (recorded) throw new Error('Recording review frames are required');
+        process.exitCode = 1;
+      }
+    }
+  }
   await mkdir(output, { recursive: true });
   temp = await mkdtemp(join(output, '.record-'));
   const gif = join(temp, 'shun.gif');
@@ -61,12 +77,6 @@ try {
   const { size } = await stat(gif);
   if (size === 0 || size > maxKb * 1000) {
     throw new Error(`Unexpected GIF size: ${size} bytes (budget: ${maxKb} kB)`);
-  }
-  if (values.frames !== undefined) {
-    const frames = resolve(values.frames);
-    await mkdir(frames, { recursive: true });
-    await docker('cp', `${name}:/result/frames/.`, frames);
-    console.log(`Review frames: ${frames}`);
   }
   await rename(gif, join(output, 'shun.gif'));
   console.log(`Generated docs/demo/shun.gif (${size} bytes)`);
