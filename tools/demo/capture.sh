@@ -130,8 +130,8 @@ key ctrl+u
 type_text d
 scene 2 noteseditor design.md draft.md
 show
-type_text gijiroku
-scene 2 gijiroku 議事録
+type_text giji
+scene 2 giji 議事録
 key ctrl+shift+p
 scene 3 議事録 meetingnotes demochecklist
 show

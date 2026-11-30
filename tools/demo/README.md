@@ -18,7 +18,7 @@ Requirements: Node.js 22 or newer (including npm), Docker with a running **Linux
 
 The command builds the current checkout with `npm run tauri build -- --debug --no-bundle`, then records the embedded Svelte frontend and real Rust commands through WebKitGTK. The recording stage has no network, host display sockets, host filesystem mounts or forwarded credentials. Its unprivileged user has a private Xvfb display, Openbox, D-Bus session, fixed HOME/XDG paths, fonts, application entries, history and documents. The nested WebKit sandbox is disabled only in this offline container, which itself has no Linux capabilities or privilege escalation. No Chrome profile, Vite server, TCP port or host keyboard is used. Autostart, update checks and desktop integration are disabled; the launcher is shown through `shun show`.
 
-The scenario uses native key events for fuzzy search, selection, Tab into args mode, history ghost acceptance, list completion, romaji migemo matching `議事録.md`, preview and `/theme` completion. Only the theme command is confirmed; the fixture applications do not need to be launched.
+The scenario uses native key events for fuzzy search, selection, Tab into args mode, history ghost acceptance, list completion, romaji prefix `giji` (mapped to `議事` by the bundled migemo dictionary) matching `議事録.md`, preview and `/theme` completion. Only the theme command is confirmed; the fixture applications do not need to be launched.
 
 Edit `fixtures/config.toml`, `fixtures/history.json`, and `fixtures/files/` to maintain the scenario inputs independently of the capture script. Sample files receive a fixed UTC modification timestamp inside the container.
 
