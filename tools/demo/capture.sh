@@ -91,8 +91,7 @@ ocr() {
         tr -d '[:space:]' | tr '[:upper:]' '[:lower:]'
 }
 verify_screen() {
-    local label=$1 dwell=$2 text expected matched attempt found pass
-    local -a passes
+    local label=$1 dwell=$2 text expected matched attempt
     shift 2
     local screenshot="/result/frames/scenes/$label.png"
     settle
@@ -100,30 +99,39 @@ verify_screen() {
         ffmpeg -hide_banner -loglevel error -y -filter_threads 1 -f x11grab -draw_mouse 0 \
             -video_size 720x420 -i "$DISPLAY" -frames:v 1 \
             "$screenshot"
-        ffmpeg -hide_banner -loglevel error -y -filter_threads 1 -i "$screenshot" -vf 'scale=1440:840:flags=lanczos' "$root/check.png"
-        ffmpeg -hide_banner -loglevel error -y -filter_threads 1 -i "$screenshot" \
-            -vf 'format=gray,negate,scale=2880:1680:flags=lanczos' "$root/check-inv.png"
-        passes=()
-        passes+=("$(ocr "$root/check.png" eng+jpn 11)")
-        passes+=("$(ocr "$root/check-inv.png" eng+jpn 11)")
-        passes+=("$(ocr "$root/check-inv.png" eng+jpn 6)")
-        passes+=("$(ocr "$root/check-inv.png" jpn 6)")
-        text=$(printf '%s|' "${passes[@]}")
-        printf '%s attempt %d: expected [%s], OCR [%s]\n' "$label" "$((attempt+1))" "$*" "$text" | tee -a /result/frames/scenes/ocr.log
-        matched=true
-        for expected in "$@"; do
-            found=false
-            for pass in "${passes[@]}"; do
-                if [[ "$pass" == *"$expected"* ]]; then
-                    found=true
-                    break
-                fi
-            done
-            if ! "$found"; then
+        case "$label" in
+            scene-07|scene-08)
+                # The diagnostic screenshot contains the selected Japanese row,
+                # but sparse page OCR misses it and mistakes the input caret for
+                # letters. Require each expected string in its own UI region.
+                local input candidate preview=''
+                input=$(read_region "$screenshot" '180:36:30:69' eng 7)
+                candidate=$(read_region "$screenshot" '120:32:30:120' jpn 7)
                 matched=false
-                break
-            fi
-        done
+                if [[ "$input" == giji && "$candidate" == 議事録 ]]; then
+                    matched=true
+                fi
+                if [[ "$label" == scene-08 ]]; then
+                    preview=$(read_region "$screenshot" '290:375:415:45' eng 6)
+                    if [[ "$preview" != *meetingnotes* || "$preview" != *demochecklist* ]]; then
+                        matched=false
+                    fi
+                fi
+                text="input=$input candidate=$candidate preview=$preview"
+                ;;
+            *)
+                ffmpeg -hide_banner -loglevel error -y -filter_threads 1 -i "$screenshot" -vf 'scale=1440:840:flags=lanczos' "$root/check.png"
+                text=$(ocr "$root/check.png" eng+jpn 11)
+                matched=true
+                for expected in "$@"; do
+                    if [[ "$text" != *"$expected"* ]]; then
+                        matched=false
+                        break
+                    fi
+                done
+                ;;
+        esac
+        printf '%s attempt %d: expected [%s], OCR [%s]\n' "$label" "$((attempt+1))" "$*" "$text" | tee -a /result/frames/scenes/ocr.log
         if "$matched"; then
             sleep "$dwell"
             return
@@ -132,6 +140,11 @@ verify_screen() {
     done
     printf 'Scene missing visible text: %s\nOCR: %s\n' "$*" "$text" >&2
     return 1
+}
+read_region() {
+    ffmpeg -hide_banner -loglevel error -y -filter_threads 1 -i "$1" \
+        -vf "crop=$2,scale=iw*4:ih*4:flags=lanczos,format=gray,negate" "$root/region.png"
+    ocr "$root/region.png" "$3" "$4"
 }
 show() { shun show; focus; settle; }
 
@@ -154,10 +167,10 @@ type_text d
 scene 2 noteseditor design.md draft.md
 show
 verify_screen reset-after-args 0 noteseditor notesexport roadmap
-type_text kadai
-scene 2 kadai 課題
+type_text giji
+scene 2 giji 議事録
 key ctrl+shift+p
-scene 3 課題 meetingnotes demochecklist
+scene 3 giji 議事録 meetingnotes demochecklist
 show
 type_text /theme
 scene 0 /theme current:
