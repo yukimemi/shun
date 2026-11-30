@@ -275,6 +275,14 @@ mod tests {
     }
 
     #[test]
+    fn fuzzy_migemo_demo_romaji_prefix_matches_document() {
+        let items = vec![item("議事録.md"), item("roadmap.md")];
+        let results = filter(&items, "giji", &SearchMode::FuzzyMigemo);
+        let names: Vec<&str> = results.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(names, vec!["議事録.md"]);
+    }
+
+    #[test]
     fn fuzzy_migemo_union_no_duplicates() {
         // "fire" matches both fuzzy and migemo — should appear only once
         let items = vec![item("Firefox"), item("Notepad")];
