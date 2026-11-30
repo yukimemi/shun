@@ -81,11 +81,15 @@ type_text() {
 # operates on the same private display captured by the video recorder.
 scene_number=0
 scene() {
-    local dwell=$1 text expected matched attempt
-    shift
     scene_number=$((scene_number+1))
-    local screenshot
-    printf -v screenshot '/result/frames/scenes/scene-%02d.png' "$scene_number"
+    local label
+    printf -v label 'scene-%02d' "$scene_number"
+    verify_screen "$label" "$@"
+}
+verify_screen() {
+    local label=$1 dwell=$2 text expected matched attempt
+    shift 2
+    local screenshot="/result/frames/scenes/$label.png"
     settle
     for ((attempt=0; attempt<8; attempt++)); do
         ffmpeg -hide_banner -loglevel error -y -filter_threads 1 -f x11grab -draw_mouse 0 \
@@ -93,7 +97,14 @@ scene() {
             "$screenshot"
         ffmpeg -hide_banner -loglevel error -y -filter_threads 1 -i "$screenshot" -vf 'scale=1440:840:flags=lanczos' "$root/check.png"
         text=$(OMP_THREAD_LIMIT=1 tesseract "$root/check.png" stdout -l eng+jpn --psm 11 2>/dev/null | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')
-        printf 'Scene %02d attempt %d: expected [%s], OCR [%s]\n' "$scene_number" "$((attempt+1))" "$*" "$text" | tee -a /result/frames/scenes/ocr.log
+        # Sparse page segmentation misses the short Japanese result and confuses
+        # the cursor with Latin letters. Read the actual input and result rows
+        # independently, using the language appropriate to each row.
+        if [[ "$label" == scene-07 || "$label" == scene-08 ]]; then
+            text+=$(read_row "$screenshot" '180:36:30:69' eng)
+            text+=$(read_row "$screenshot" '120:32:30:120' jpn)
+        fi
+        printf '%s attempt %d: expected [%s], OCR [%s]\n' "$label" "$((attempt+1))" "$*" "$text" | tee -a /result/frames/scenes/ocr.log
         matched=true
         for expected in "$@"; do
             if [[ "$text" != *"$expected"* ]]; then
@@ -109,6 +120,12 @@ scene() {
     done
     printf 'Scene missing visible text: %s\nOCR: %s\n' "$*" "$text" >&2
     return 1
+}
+read_row() {
+    ffmpeg -hide_banner -loglevel error -y -filter_threads 1 -i "$1" \
+        -vf "crop=$2,scale=iw*4:ih*4:flags=lanczos,format=gray,negate" "$root/row.png"
+    OMP_THREAD_LIMIT=1 tesseract "$root/row.png" stdout -l "$3" --psm 7 2>/dev/null |
+        tr -d '[:space:]' | tr '[:upper:]' '[:lower:]'
 }
 show() { shun show; focus; settle; }
 
@@ -130,10 +147,11 @@ key ctrl+u
 type_text d
 scene 2 noteseditor design.md draft.md
 show
-type_text giji
-scene 2 giji 議事録
+verify_screen reset-after-args 0 noteseditor notesexport roadmap
+type_text kadai
+scene 2 kadai 課題
 key ctrl+shift+p
-scene 3 議事録 meetingnotes demochecklist
+scene 3 課題 meetingnotes demochecklist
 show
 type_text /theme
 scene 0 /theme current:
