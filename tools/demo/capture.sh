@@ -86,8 +86,13 @@ scene() {
     printf -v label 'scene-%02d' "$scene_number"
     verify_screen "$label" "$@"
 }
+ocr() {
+    OMP_THREAD_LIMIT=1 tesseract "$1" stdout -l "$2" --psm "$3" 2>/dev/null |
+        tr -d '[:space:]' | tr '[:upper:]' '[:lower:]'
+}
 verify_screen() {
-    local label=$1 dwell=$2 text expected matched attempt
+    local label=$1 dwell=$2 text expected matched attempt found pass
+    local -a passes
     shift 2
     local screenshot="/result/frames/scenes/$label.png"
     settle
@@ -96,18 +101,25 @@ verify_screen() {
             -video_size 720x420 -i "$DISPLAY" -frames:v 1 \
             "$screenshot"
         ffmpeg -hide_banner -loglevel error -y -filter_threads 1 -i "$screenshot" -vf 'scale=1440:840:flags=lanczos' "$root/check.png"
-        text=$(OMP_THREAD_LIMIT=1 tesseract "$root/check.png" stdout -l eng+jpn --psm 11 2>/dev/null | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')
-        # Sparse page segmentation misses the short Japanese result and confuses
-        # the cursor with Latin letters. Read the actual input and result rows
-        # independently, using the language appropriate to each row.
-        if [[ "$label" == scene-07 || "$label" == scene-08 ]]; then
-            text+=$(read_row "$screenshot" '180:36:30:69' eng)
-            text+=$(read_row "$screenshot" '120:32:30:120' jpn)
-        fi
+        ffmpeg -hide_banner -loglevel error -y -filter_threads 1 -i "$screenshot" \
+            -vf 'format=gray,negate,scale=2880:1680:flags=lanczos' "$root/check-inv.png"
+        passes=()
+        passes+=("$(ocr "$root/check.png" eng+jpn 11)")
+        passes+=("$(ocr "$root/check-inv.png" eng+jpn 11)")
+        passes+=("$(ocr "$root/check-inv.png" eng+jpn 6)")
+        passes+=("$(ocr "$root/check-inv.png" jpn 6)")
+        text=$(printf '%s|' "${passes[@]}")
         printf '%s attempt %d: expected [%s], OCR [%s]\n' "$label" "$((attempt+1))" "$*" "$text" | tee -a /result/frames/scenes/ocr.log
         matched=true
         for expected in "$@"; do
-            if [[ "$text" != *"$expected"* ]]; then
+            found=false
+            for pass in "${passes[@]}"; do
+                if [[ "$pass" == *"$expected"* ]]; then
+                    found=true
+                    break
+                fi
+            done
+            if ! "$found"; then
                 matched=false
                 break
             fi
@@ -120,12 +132,6 @@ verify_screen() {
     done
     printf 'Scene missing visible text: %s\nOCR: %s\n' "$*" "$text" >&2
     return 1
-}
-read_row() {
-    ffmpeg -hide_banner -loglevel error -y -filter_threads 1 -i "$1" \
-        -vf "crop=$2,scale=iw*4:ih*4:flags=lanczos,format=gray,negate" "$root/row.png"
-    OMP_THREAD_LIMIT=1 tesseract "$root/row.png" stdout -l "$3" --psm 7 2>/dev/null |
-        tr -d '[:space:]' | tr '[:upper:]' '[:lower:]'
 }
 show() { shun show; focus; settle; }
 
