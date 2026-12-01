@@ -969,9 +969,9 @@ async fn install_update(app: tauri::AppHandle) -> Result<(), String> {
                 // shun が Windows Terminal 等の Job Object 内で動いている場合、通常の spawn では
                 // PowerShell も同じ Job Object に入り、shun 終了と同時に kill される。
                 // このフラグで Job Object から脱出させることで PowerShell が生き残れる。
-                // CREATE_NO_WINDOW: コンソールウィンドウを表示しない。
+                // CREATE_NEW_CONSOLE: shun の終了後も Scoop の進捗とエラーを表示する。
                 const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
-                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
 
                 log::info!("install_update: Scoop install detected, checking for updates...");
                 let updater = app.updater().map_err(|e| e.to_string())?;
@@ -1013,7 +1013,7 @@ async fn install_update(app: tauri::AppHandle) -> Result<(), String> {
                     "update-log",
                     serde_json::json!({
                         "line": format!(
-                            "Quitting shun to run: scoop update shun (log: {})",
+                            "Opening Scoop update window (log: {})",
                             log_path.display()
                         )
                     }),
@@ -1043,7 +1043,7 @@ async fn install_update(app: tauri::AppHandle) -> Result<(), String> {
                         "-Command",
                         &ps_cmd,
                     ])
-                    .creation_flags(CREATE_BREAKAWAY_FROM_JOB | CREATE_NO_WINDOW)
+                    .creation_flags(CREATE_BREAKAWAY_FROM_JOB | CREATE_NEW_CONSOLE)
                     .current_dir(&ps_cwd)
                     .spawn()
                     .map_err(|e| format!("failed to spawn powershell: {e}"))?;
@@ -1683,33 +1683,45 @@ fn position_window(window: &tauri::WebviewWindow, cfg: &config::Config, win_w: f
 #[cfg(target_os = "windows")]
 fn build_scoop_ps_cmd(pid: u32, launch_str: &str, log_path_str: &str) -> String {
     format!(
-        "$ProgressPreference = 'SilentlyContinue'; \
-         $ErrorActionPreference = 'Continue'; \
+        "$Host.UI.RawUI.WindowTitle = 'shun update (Scoop)'; \
+         $ProgressPreference = 'Continue'; \
          Set-Location -LiteralPath $env:TEMP; \
          try {{ Start-Transcript -LiteralPath '{log_path_str}' -Force | Out-Null }} catch {{}}; \
-         Write-Output \"[shun-updater] cwd=$((Get-Location).Path)\"; \
+         Write-Host 'Updating shun via Scoop. Please wait for shun to restart.'; \
+         Write-Host 'Log: {log_path_str}'; \
          Write-Output \"[shun-updater] waiting for pid {pid} to exit...\"; \
          while (Get-Process -Id {pid} -ErrorAction SilentlyContinue) \
          {{ Start-Sleep -Milliseconds 100 }}; \
-         Write-Output '[shun-updater] pid exited, resolving scoop command...'; \
-         $scoopCmd = (Get-Command scoop -ErrorAction SilentlyContinue).Source; \
-         if (-not $scoopCmd) {{ $scoopCmd = Join-Path $env:USERPROFILE 'scoop\\shims\\scoop.cmd' }}; \
-         Write-Output \"[shun-updater] scoopCmd=$scoopCmd\"; \
-         if (-not (Test-Path -LiteralPath $scoopCmd)) {{ \
-             Write-Output '[shun-updater] ERROR: scoop command not found'; \
-             try {{ Stop-Transcript | Out-Null }} catch {{}}; \
-             exit 1 \
+         $exitCode = 0; \
+         try {{ \
+             $scoopCmd = (Get-Command scoop -ErrorAction SilentlyContinue).Source; \
+             if (-not $scoopCmd) {{ $scoopCmd = Join-Path $env:USERPROFILE 'scoop\\shims\\scoop.cmd' }}; \
+             Write-Output \"[shun-updater] scoopCmd=$scoopCmd\"; \
+             if (-not (Test-Path -LiteralPath $scoopCmd)) {{ throw 'scoop command not found' }}; \
+             Write-Output '[shun-updater] running: scoop update shun'; \
+             $LASTEXITCODE = 0; \
+             & $scoopCmd update shun 2>&1 | ForEach-Object {{ Write-Output \"[scoop] $_\" }}; \
+             Write-Output \"[shun-updater] scoop exit code = $LASTEXITCODE\"; \
+             if ($LASTEXITCODE -ne 0) {{ throw \"Scoop update failed (exit code $LASTEXITCODE)\" }}; \
+             Write-Host 'Update complete.' \
+         }} catch {{ \
+             Write-Host \"[shun-updater] ERROR: $_\" -ForegroundColor Red; \
+             $exitCode = 1 \
          }}; \
-         Write-Output '[shun-updater] running: scoop update shun'; \
-         & $scoopCmd update shun 2>&1 | ForEach-Object {{ Write-Output \"[scoop] $_\" }}; \
-         Write-Output \"[shun-updater] scoop exit code = $LASTEXITCODE\"; \
-         if (Test-Path -LiteralPath '{launch_str}') {{ \
+         try {{ \
+             if (-not (Test-Path -LiteralPath '{launch_str}')) {{ throw 'shun executable not found: {launch_str}' }}; \
              Write-Output ('[shun-updater] launching ' + '{launch_str}'); \
-             Start-Process -FilePath '{launch_str}' \
-         }} else {{ \
-             Write-Output ('[shun-updater] ERROR: launch path not found: ' + '{launch_str}') \
+             Start-Process -FilePath '{launch_str}' -ErrorAction Stop \
+         }} catch {{ \
+             Write-Host \"[shun-updater] Restart failed: $_\" -ForegroundColor Red; \
+             $exitCode = 1 \
          }}; \
-         try {{ Stop-Transcript | Out-Null }} catch {{}}"
+         if ($exitCode -ne 0) {{ \
+             Write-Host 'See the update log: {log_path_str}' -ForegroundColor Yellow \
+         }}; \
+         try {{ Stop-Transcript | Out-Null }} catch {{}}; \
+         if ($exitCode -ne 0) {{ Read-Host 'Press Enter to close this window' | Out-Null }}; \
+         exit $exitCode"
     )
 }
 
@@ -2063,12 +2075,6 @@ mod tests {
     }
 
     #[test]
-    fn scoop_ps_cmd_suppresses_progress() {
-        let cmd = build_scoop_ps_cmd(1, "shun.exe", LOG);
-        assert!(cmd.contains("$ProgressPreference = 'SilentlyContinue'"));
-    }
-
-    #[test]
     fn scoop_ps_cmd_starts_transcript_at_log_path() {
         let cmd = build_scoop_ps_cmd(1, "shun.exe", LOG);
         // `-LiteralPath` は `[` / `]` を含むパスでも安全に扱うため `-Path` より推奨
@@ -2096,15 +2102,6 @@ mod tests {
     fn scoop_ps_cmd_escapes_junction_before_update() {
         let cmd = build_scoop_ps_cmd(1, "shun.exe", LOG);
         assert!(cmd.contains("Set-Location -LiteralPath $env:TEMP"));
-    }
-
-    #[test]
-    fn create_breakaway_from_job_flag_value() {
-        // Windows API 定数値の確認
-        const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        assert_eq!(CREATE_BREAKAWAY_FROM_JOB, 0x01000000);
-        assert_eq!(CREATE_NO_WINDOW, 0x08000000);
     }
 }
 
