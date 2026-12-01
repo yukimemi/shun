@@ -62,6 +62,8 @@ scoop bucket add yukimemi https://github.com/yukimemi/scoop-bucket
 scoop install yukimemi/shun
 ```
 
+On Scoop installations, `/update` opens a separate PowerShell window with the update progress while shun is closed. The window closes after a successful update and relaunch; if an error occurs, it stays open until you press Enter.
+
 **macOS — Homebrew**
 ```bash
 brew tap yukimemi/tap
