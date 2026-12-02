@@ -528,15 +528,9 @@ fn merge_toml(base: &mut toml::Value, extra: toml::Value) {
     };
     let mut append_overlay = toml::Table::new();
     for (key, extra_val) in extra_t {
-        if APPEND_KEYS.contains(&key.as_str()) {
-            // Preserve replace semantics if both sides happen to be malformed tables;
-            // for all array/scalar combinations `teravars::deep_merge` matches exactly.
-            let both_tables = matches!(base_t.get(&key), Some(toml::Value::Table(_)))
-                && matches!(&extra_val, toml::Value::Table(_));
-            if !both_tables {
-                append_overlay.insert(key, extra_val);
-                continue;
-            }
+        if APPEND_KEYS.contains(&key.as_str()) && extra_val.is_array() {
+            append_overlay.insert(key, extra_val);
+            continue;
         } else if TABLE_MERGE_KEYS.contains(&key.as_str()) {
             if let Some(toml::Value::Table(base_sub)) = base_t.get_mut(&key) {
                 if let toml::Value::Table(extra_sub) = extra_val {
@@ -2132,7 +2126,7 @@ dir = "/base"
 
 [[apps]]
 name = "Tool"
-path = "{{ vars.dir }}/tool"
+path = "{{ vars.dir }}/tool {{ args }} {{ file_path }}"
 "#,
         )
         .unwrap();
@@ -2156,7 +2150,7 @@ dir = "/local"
         // Eager per-file rendering freezes config.toml at "/base/tool" instead of "/local/tool"
         assert_eq!(
             merged.config["apps"][0]["path"].as_str(),
-            Some("/base/tool")
+            Some("/base/tool {{ args }} {{ file_path }}")
         );
         assert_eq!(merged.vars["dir"].as_str(), Some("/local"));
     }
@@ -2171,6 +2165,12 @@ dir = "/local"
 [vars]
 a = "hello"
 b = "{{ vars.a }} world"
+
+{% if true %}
+[[apps]]
+name = "{{ vars.b }}"
+path = "dummy"
+{% endif %}
 "#,
         )
         .unwrap();
@@ -2185,6 +2185,27 @@ b = "{{ vars.a }} world"
         .unwrap();
         // Unlike shun's raw [vars] preservation, teravars expands [vars].b
         assert_eq!(merged.vars["b"].as_str(), Some("hello world"));
+        assert_eq!(
+            merged.config["apps"][0]["name"].as_str(),
+            Some("hello world")
+        );
+    }
+
+    #[test]
+    fn teravars_load_merged_supports_include() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("config.toml");
+        std::fs::write(&root, "include = ['extra.toml']").unwrap();
+        std::fs::write(dir.path().join("extra.toml"), "max_items = 15").unwrap();
+
+        let merged = teravars::load_merged_with(
+            [&root],
+            &mut teravars::Engine::new_minimal(),
+            &teravars::Context::new(),
+            &shun_teravars_options(),
+        )
+        .unwrap();
+        assert_eq!(merged.config["max_items"].as_integer(), Some(15));
     }
 
     #[test]
