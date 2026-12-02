@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "shun",
-  "version": "5.6.14",
+  "version": "5.6.15",
   "identifier": "com.yukimemi.shun",
   "build": {
     "beforeDevCommand": "npm run dev",
