@@ -101,7 +101,7 @@ pub fn activate_or_launch(
             return apps::launch_with_extra(item, Vec::new(), vars);
         };
         let spec = windows_impl::spec_for(item, &app, &window);
-        let Some(guard) = windows_impl::EntryGuard::acquire(&spec.marker) else {
+        let Some(guard) = windows_impl::EntryGuard::acquire(&spec.pending_key) else {
             return Ok(());
         };
         resolve_outcome(windows_impl::activate(&spec, toggle), &item.name, || {
@@ -215,15 +215,23 @@ fn try_activate(
 /// 対象を絞るフィルタ: 可視ウィンドウのみ、オーナーウィンドウを持たない、
 /// `WS_EX_TOOLWINDOW` を除外（通常のアプリウィンドウのみを対象にする）。
 ///
-/// **ウィンドウの関連付け**: タイトルは後から変わる（Windows Terminal のタブ切替など）ため、
-/// タイトルだけに頼ると既存ウィンドウを見失い、`wt -w name new-tab` が重複タブを作る。
-/// そこで shun は対象ウィンドウに `SetPropW` でエントリ固有のマーカー（エントリ名・
-/// 解決済み exe stem・起動設定・タイトル条件のバージョン付き指紋）を付ける。
+/// **タイトル条件なし（アプリ全体）**: `window_title` / `window_title_exclude` のいずれも
+/// 指定されていないエントリは、ウィンドウ単位の永続マーカーを付けない（過去のバージョンが
+/// 付けた古いマーカーも読み飛ばす）。押下ごとに現在の可視・適格ウィンドウから選び、
+/// `activate` は列挙先頭を前面化、`toggle` はフォアグラウンドの適格ウィンドウを最小化する。
+/// 見つからず起動した場合は最大約 10 秒の重複起動抑止（`EntryGuard`）を維持し、適格ウィンドウが
+/// 1 つでも現れたらマーカーを付けずに探索を終了する。
+///
+/// **タイトル条件あり（ウィンドウの関連付け）**: `window_title` または `window_title_exclude`
+/// を指定したエントリ（除外条件のみの指定も含む）は、タイトルが後から変わっても（Windows Terminal
+/// のタブ切替など）既存ウィンドウを見失わないよう、対象ウィンドウに `SetPropW` でエントリ固有の
+/// マーカー（エントリ名・解決済み exe stem・起動設定・タイトル条件のバージョン付き指紋）を付ける。
 /// ウィンドウプロパティはウィンドウと運命を共にするため HWND の再利用で別ウィンドウを
 /// 掴むことがなく、shun を再起動しても残る。補完設定や無関係な変数の編集では失われない。
 ///
 /// - マーカー付きウィンドウがちょうど1つ → タイトルの正条件は無視してそれを操作する
-///   （`title_exclude` は維持する）。複数なら曖昧なので何もしない（`ActionFailed`）。
+///   （`title_exclude` と可視・適格条件は維持し、満たさなければ `Blocked` として起動もしない）。
+///   複数なら曖昧なので何もしない（`ActionFailed`）。
 /// - マーカーが無ければ従来どおり exe + タイトルで探す。一意に一致したときだけマーカーを付ける。
 /// - 見つからず起動した場合、バックグラウンドで最大約 10 秒、exe + タイトルが一意に一致する
 ///   ウィンドウを探してマーカーを付ける（`wt` が既存プロセスへ転送するため PID は使えない）。
@@ -253,7 +261,7 @@ mod windows_impl {
     const DISCOVERY_POLLS: u32 = 50;
     const DISCOVERY_INTERVAL: std::time::Duration = std::time::Duration::from_millis(200);
 
-    /// 起動後のウィンドウ探索中のエントリ（マーカーキーで識別）。
+    /// 起動後のウィンドウ探索中のエントリ（エントリ指紋キーで識別）。
     static PENDING: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
 
     /// 探す対象ウィンドウの条件。exe stem 一致 AND タイトル部分一致（指定時）
@@ -264,8 +272,20 @@ mod windows_impl {
         title: Option<String>,
         /// 小文字化済み
         title_exclude: Option<String>,
-        /// ウィンドウプロパティ名（指紋入り）
-        pub(super) marker: String,
+        /// 起動後探索の重複抑止キー（エントリ指紋）。タイトル条件ありのときはウィンドウプロパティ名も兼ねる。
+        pub(super) pending_key: String,
+    }
+
+    impl Spec {
+        /// タイトル条件（正条件・除外条件の少なくとも一方）を持つ場合のみウィンドウ単位で追跡する。
+        pub(super) fn tracks_window(&self) -> bool {
+            self.title.is_some() || self.title_exclude.is_some()
+        }
+
+        /// ウィンドウ単位追跡が有効なときだけ `SetPropW`/`GetPropW` 用のマーカー名を返す。
+        pub(super) fn window_marker(&self) -> Option<&str> {
+            self.tracks_window().then_some(self.pending_key.as_str())
+        }
     }
 
     /// 列挙した通常ウィンドウ1つ分の判定結果。
@@ -289,24 +309,29 @@ mod windows_impl {
         Blocked,
         /// マーカー無し・厳密一致が一意 → 関連付けてよい。
         Bind(isize),
-        /// マーカー無し・厳密一致が複数 → 従来どおり先頭を操作するが関連付けはしない。
+        /// 関連付けず先頭を操作する（アプリ全体エントリ、またはタイトル指定で複数一致）。
         First(isize),
         None,
     }
 
-    fn select(cands: &[Candidate]) -> Selection {
-        let marked: Vec<_> = cands.iter().filter(|c| c.marked).collect();
-        match marked.len() {
-            1 if marked[0].not_excluded => return Selection::Tracked(marked[0].hwnd),
-            1 => return Selection::Blocked,
-            0 => {}
-            _ => return Selection::Ambiguous,
+    fn select(cands: &[Candidate], tracks_window: bool) -> Selection {
+        if tracks_window {
+            let mut marked = cands.iter().filter(|c| c.marked);
+            if let Some(c) = marked.next() {
+                return if marked.next().is_some() {
+                    Selection::Ambiguous
+                } else if c.not_excluded {
+                    Selection::Tracked(c.hwnd)
+                } else {
+                    Selection::Blocked
+                };
+            }
         }
-        let strict: Vec<_> = cands.iter().filter(|c| c.strict).collect();
-        match strict.len() {
-            0 => Selection::None,
-            1 => Selection::Bind(strict[0].hwnd),
-            _ => Selection::First(strict[0].hwnd),
+        let mut strict = cands.iter().filter(|c| c.strict);
+        match strict.next() {
+            None => Selection::None,
+            Some(c) if tracks_window && strict.next().is_none() => Selection::Bind(c.hwnd),
+            Some(c) => Selection::First(c.hwnd),
         }
     }
 
@@ -318,15 +343,24 @@ mod windows_impl {
         }
     }
 
-    /// 起動後探索用: 厳密一致が一意のときだけ返す。
-    fn discover(cands: &[Candidate]) -> Option<isize> {
-        if cands.iter().any(|c| c.marked) {
-            return None;
-        }
-        let mut strict = cands.iter().filter(|c| c.strict);
-        match (strict.next(), strict.next()) {
-            (Some(c), None) => Some(c.hwnd),
-            _ => None,
+    #[derive(Debug, PartialEq)]
+    enum DiscoveryAction {
+        /// 対象ウィンドウ未出現（または追跡対象の一意化待ち）。探索を継続する。
+        Continue,
+        /// アプリ全体エントリで適格ウィンドウを検出 → マーカーは付けず探索を終了する。
+        Done,
+        /// 追跡対象の一意な厳密一致を検出 → マーカーを付けて探索を終了する。
+        Bind(isize),
+    }
+
+    /// 起動後探索用:
+    /// - アプリ全体（`!tracks_window`）: 適格ウィンドウが1つでも現れたら `Done`（関連付けない）。
+    /// - タイトル指定あり（`tracks_window`）: マーカー付きが無く厳密一致が一意のときだけ `Bind`。
+    fn discover(cands: &[Candidate], tracks_window: bool) -> DiscoveryAction {
+        match select(cands, tracks_window) {
+            Selection::Bind(h) => DiscoveryAction::Bind(h),
+            Selection::First(_) if !tracks_window => DiscoveryAction::Done,
+            _ => DiscoveryAction::Continue,
         }
     }
 
@@ -363,7 +397,7 @@ mod windows_impl {
         let stem = app.to_lowercase();
         let normalize = |s: Option<&str>| s.filter(|t| !t.is_empty()).map(str::to_lowercase);
         Spec {
-            marker: marker_name(item, &stem, window),
+            pending_key: marker_name(item, &stem, window),
             stem,
             title: normalize(window.title),
             title_exclude: normalize(window.title_exclude),
@@ -412,15 +446,16 @@ mod windows_impl {
 
     pub(super) fn activate(spec: &Spec, toggle: bool) -> Result<ActivateOutcome, String> {
         let cands = enumerate(spec)?;
-        let selection = select(&cands);
+        let selection = select(&cands, spec.tracks_window());
         let hwnd = match selection {
             Selection::Tracked(h) | Selection::First(h) => h,
             Selection::Bind(h) => {
-                if let Err(e) =
-                    unsafe { set_marker(HWND(h as *mut std::ffi::c_void), &spec.marker) }
-                {
-                    // 関連付けられないだけで、見つかった対象の操作は続行できる。
-                    log::warn!("app_window(windows): could not mark window: {e}");
+                if let Some(marker) = spec.window_marker() {
+                    if let Err(e) = unsafe { set_marker(HWND(h as *mut std::ffi::c_void), marker) }
+                    {
+                        // 関連付けられないだけで、見つかった対象の操作は続行できる。
+                        log::warn!("app_window(windows): could not mark window: {e}");
+                    }
                 }
                 h
             }
@@ -442,8 +477,8 @@ mod windows_impl {
         let hwnd = HWND(hwnd as *mut std::ffi::c_void);
 
         unsafe {
-            // Once associated, only that HWND may be minimized. Before association,
-            // retain the foreground preference among multiple strict matches.
+            // Once associated, only that HWND may be minimized. For app-wide entries
+            // or before association, minimize whichever eligible match is foreground.
             if toggle {
                 let foreground = GetForegroundWindow();
                 let fg_is_target = !foreground.is_invalid()
@@ -468,35 +503,40 @@ mod windows_impl {
         Ok(ActivateOutcome::Activated)
     }
 
-    /// 起動直後にウィンドウを探してマーカーを付けるスレッドを開始する。
+    /// 起動直後にウィンドウを探索するスレッドを開始する。
+    /// タイトル条件ありのエントリは一意一致へマーカーを付け、アプリ全体エントリは適格ウィンドウが
+    /// 現れ次第（マーカーを付けずに）探索を終了する。
     /// The worker owns pending state; failed spawn and unwinding release it too.
     pub(super) fn start_discovery(spec: Spec, guard: EntryGuard) {
         let _ = std::thread::Builder::new()
             .name("shun-window-discovery".into())
-            .spawn({
-                move || {
-                    let _guard = guard;
-                    for _ in 0..DISCOVERY_POLLS {
-                        std::thread::sleep(DISCOVERY_INTERVAL);
-                        let Ok(cands) = enumerate(&spec) else {
-                            continue;
-                        };
-                        if let Some(h) = discover(&cands) {
-                            let hwnd = HWND(h as *mut std::ffi::c_void);
-                            unsafe {
-                                if IsWindow(Some(hwnd)).as_bool() {
-                                    if let Err(e) = set_marker(hwnd, &spec.marker) {
-                                        log::warn!(
-                                            "app_window(windows): could not mark window: {e}"
-                                        );
-                                    }
+            .spawn(move || discover_after_launch(spec, guard));
+    }
+
+    fn discover_after_launch(spec: Spec, _guard: EntryGuard) {
+        for _ in 0..DISCOVERY_POLLS {
+            std::thread::sleep(DISCOVERY_INTERVAL);
+            let Ok(cands) = enumerate(&spec) else {
+                continue;
+            };
+            match discover(&cands, spec.tracks_window()) {
+                DiscoveryAction::Continue => {}
+                DiscoveryAction::Done => break,
+                DiscoveryAction::Bind(h) => {
+                    if let Some(marker) = spec.window_marker() {
+                        let hwnd = HWND(h as *mut std::ffi::c_void);
+                        unsafe {
+                            if IsWindow(Some(hwnd)).as_bool() {
+                                if let Err(e) = set_marker(hwnd, marker) {
+                                    log::warn!("app_window(windows): could not mark window: {e}");
                                 }
                             }
-                            break;
                         }
                     }
+                    break;
                 }
-            });
+            }
+        }
     }
 
     /// フォアグラウンドロックを回避して `hwnd` を前面に出す。
@@ -585,7 +625,9 @@ mod windows_impl {
         let state = &mut *(lparam.0 as *mut EnumState);
 
         let spec = state.spec;
-        let marked = has_marker(hwnd, &spec.marker);
+        let marked = spec
+            .window_marker()
+            .is_some_and(|marker| has_marker(hwnd, marker));
         let ownerless = GetWindow(hwnd, GW_OWNER).map_or(true, |owner| owner.is_invalid());
         let eligible = IsWindowVisible(hwnd).as_bool()
             && ownerless
@@ -604,7 +646,7 @@ mod windows_impl {
             }
             return true.into();
         }
-        let (strict, not_excluded) = if spec.title.is_none() && spec.title_exclude.is_none() {
+        let (strict, not_excluded) = if !spec.tracks_window() {
             (true, true)
         } else {
             let title = window_title(hwnd).to_lowercase();
@@ -630,6 +672,55 @@ mod windows_impl {
     #[cfg(test)]
     mod tests {
         use super::*;
+        use windows::core::w;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, SetWindowTextW, SW_HIDE, SW_SHOWNOACTIVATE,
+            WS_EX_NOACTIVATE, WS_OVERLAPPEDWINDOW,
+        };
+
+        /// Serializes native HWND tests that create top-level windows belonging to
+        /// the shared test-runner executable, preventing cross-test enumeration interference.
+        static NATIVE_WINDOW_TEST_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+
+        fn lock_native_window_tests() -> std::sync::MutexGuard<'static, ()> {
+            NATIVE_WINDOW_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+        }
+
+        struct TestWindow(HWND);
+        impl Drop for TestWindow {
+            fn drop(&mut self) {
+                unsafe {
+                    let _ = DestroyWindow(self.0);
+                }
+            }
+        }
+
+        fn create_test_window(title: &str) -> TestWindow {
+            let title_wide = wide(title);
+            let hwnd = unsafe {
+                CreateWindowExW(
+                    WS_EX_NOACTIVATE,
+                    w!("STATIC"),
+                    PCWSTR(title_wide.as_ptr()),
+                    WS_OVERLAPPEDWINDOW,
+                    0,
+                    0,
+                    100,
+                    100,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap()
+            };
+            unsafe {
+                let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            }
+            TestWindow(hwnd)
+        }
 
         fn c(hwnd: isize, marked: bool, strict: bool, not_excluded: bool) -> Candidate {
             Candidate {
@@ -641,54 +732,150 @@ mod windows_impl {
         }
 
         #[test]
+        fn spec_tracks_window_only_when_title_filters_are_present() {
+            let item = item();
+            for (title, title_exclude, expected) in [
+                (None, None, false),
+                (Some(""), None, false),
+                (None, Some(""), false),
+                (Some(""), Some(""), false),
+                (Some("Yazi"), None, true),
+                (None, Some("Yazi"), true),
+                (Some("Term"), Some("Yazi"), true),
+            ] {
+                let window = super::super::WindowMatch {
+                    app: Some("EXCEL"),
+                    title,
+                    title_exclude,
+                };
+                let spec = spec_for(&item, "EXCEL", &window);
+                assert_eq!(spec.tracks_window(), expected);
+                assert_eq!(
+                    spec.window_marker(),
+                    expected.then_some(spec.pending_key.as_str())
+                );
+            }
+        }
+
+        #[test]
         fn marked_window_wins_despite_title_drift() {
             let cands = [c(1, false, true, true), c(2, true, false, true)];
-            assert_eq!(select(&cands), Selection::Tracked(2));
+            assert_eq!(select(&cands, true), Selection::Tracked(2));
         }
 
         #[test]
         fn tracked_toggle_ignores_unrelated_foreground_strict_match() {
             let cands = [c(1, false, true, true), c(2, true, false, true)];
-            let selection = select(&cands);
+            let selection = select(&cands, true);
             assert!(!foreground_is_target(&selection, &cands, 1));
             assert!(foreground_is_target(&selection, &cands, 2));
             let untracked = [c(1, false, true, true), c(2, false, true, true)];
-            assert!(foreground_is_target(&select(&untracked), &untracked, 2));
+            assert!(foreground_is_target(
+                &select(&untracked, true),
+                &untracked,
+                2
+            ));
+        }
+
+        #[test]
+        fn app_wide_selection_and_toggle_decisions_ignore_markers() {
+            // Zero eligible windows -> None (fallback to launch).
+            assert_eq!(select(&[], false), Selection::None);
+            assert!(!foreground_is_target(&Selection::None, &[], 1));
+
+            // Single eligible window -> First (never Bind).
+            let single = [c(1, false, true, true)];
+            let single_sel = select(&single, false);
+            assert_eq!(single_sel, Selection::First(1));
+            assert!(foreground_is_target(&single_sel, &single, 1));
+            assert!(!foreground_is_target(&single_sel, &single, 99));
+
+            // Multiple eligible windows -> First (topmost), toggle minimizes whichever is foreground.
+            let multi = [c(1, false, true, true), c(2, false, true, true)];
+            let multi_sel = select(&multi, false);
+            assert_eq!(multi_sel, Selection::First(1));
+            assert!(foreground_is_target(&multi_sel, &multi, 1));
+            assert!(foreground_is_target(&multi_sel, &multi, 2));
+            assert!(!foreground_is_target(&multi_sel, &multi, 99));
+
+            // Hidden stale marker + visible eligible -> ignores stale marker and selects visible.
+            let hidden_marked = [c(1, true, false, false), c(2, false, true, true)];
+            let hidden_sel = select(&hidden_marked, false);
+            assert_eq!(hidden_sel, Selection::First(2));
+            assert!(!foreground_is_target(&hidden_sel, &hidden_marked, 1));
+            assert!(foreground_is_target(&hidden_sel, &hidden_marked, 2));
+
+            // Visible stale marker(s) -> First (never Tracked, Bind, or Ambiguous).
+            let single_stale = [c(1, true, true, true)];
+            assert_eq!(select(&single_stale, false), Selection::First(1));
+            let multi_stale = [c(1, true, true, true), c(2, true, true, true)];
+            assert_eq!(select(&multi_stale, false), Selection::First(1));
         }
 
         #[test]
         fn marked_but_excluded_blocks_even_with_an_unrelated_strict_match() {
             let cands = [c(2, true, false, false), c(3, false, true, true)];
-            assert_eq!(select(&cands), Selection::Blocked);
+            assert_eq!(select(&cands, true), Selection::Blocked);
         }
 
         #[test]
         fn multiple_marked_is_ambiguous() {
             let cands = [c(1, true, true, true), c(2, true, true, true)];
-            assert_eq!(select(&cands), Selection::Ambiguous);
+            assert_eq!(select(&cands, true), Selection::Ambiguous);
         }
 
         #[test]
         fn unmarked_unique_binds_and_multiple_does_not() {
             assert_eq!(
-                select(&[c(1, false, true, true), c(2, false, false, true)]),
+                select(&[c(1, false, true, true), c(2, false, false, true)], true),
                 Selection::Bind(1)
             );
             assert_eq!(
-                select(&[c(1, false, true, true), c(2, false, true, true)]),
+                select(&[c(1, false, true, true), c(2, false, true, true)], true),
                 Selection::First(1)
             );
-            assert_eq!(select(&[c(1, false, false, true)]), Selection::None);
+            assert_eq!(select(&[c(1, false, false, true)], true), Selection::None);
         }
 
         #[test]
-        fn discovery_requires_unique_strict_match() {
-            assert_eq!(discover(&[c(1, false, true, true)]), Some(1));
+        fn discovery_requires_unique_strict_match_for_tracked_entries() {
             assert_eq!(
-                discover(&[c(1, false, true, true), c(2, false, true, true)]),
-                None
+                discover(&[c(1, false, true, true)], true),
+                DiscoveryAction::Bind(1)
             );
-            assert_eq!(discover(&[c(1, false, false, true)]), None);
+            assert_eq!(
+                discover(&[c(1, false, true, true), c(2, false, true, true)], true),
+                DiscoveryAction::Continue
+            );
+            assert_eq!(
+                discover(&[c(1, true, false, true), c(2, false, true, true)], true),
+                DiscoveryAction::Continue
+            );
+            assert_eq!(
+                discover(&[c(1, false, false, true)], true),
+                DiscoveryAction::Continue
+            );
+        }
+
+        #[test]
+        fn discovery_completes_on_any_eligible_window_for_app_wide_entries() {
+            assert_eq!(discover(&[], false), DiscoveryAction::Continue);
+            assert_eq!(
+                discover(&[c(1, true, false, false)], false),
+                DiscoveryAction::Continue
+            );
+            assert_eq!(
+                discover(&[c(1, false, true, true)], false),
+                DiscoveryAction::Done
+            );
+            assert_eq!(
+                discover(&[c(1, false, true, true), c(2, false, true, true)], false),
+                DiscoveryAction::Done
+            );
+            assert_eq!(
+                discover(&[c(1, true, true, true)], false),
+                DiscoveryAction::Done
+            );
         }
 
         fn item() -> LaunchItem {
@@ -750,33 +937,23 @@ mod windows_impl {
             let vars = std::collections::HashMap::new();
             let spec = spec_for(&item, window.app.unwrap(), &window);
             assert!(super::super::activate_or_launch(&item, window, false, &vars).is_err());
-            let guard = EntryGuard::acquire(&spec.marker).expect("failed launch releases pending");
-            assert!(EntryGuard::acquire(&spec.marker).is_none());
+            let guard =
+                EntryGuard::acquire(&spec.pending_key).expect("failed launch releases pending");
+            assert!(EntryGuard::acquire(&spec.pending_key).is_none());
+            // While pending, repeat hotkey presses return Ok(()) without attempting a duplicate launch.
+            assert!(super::super::activate_or_launch(&item, window, false, &vars).is_ok());
             let worker = std::thread::spawn(move || {
                 let _guard = guard;
                 panic!("exercise discovery unwinding");
             });
             assert!(worker.join().is_err());
-            assert!(EntryGuard::acquire(&spec.marker).is_some());
+            assert!(EntryGuard::acquire(&spec.pending_key).is_some());
         }
 
         #[test]
         fn native_marker_tracks_title_restart_exclusion_and_window_lifetime() {
-            use windows::core::w;
-            use windows::Win32::UI::WindowsAndMessaging::{
-                CreateWindowExW, DestroyWindow, SetWindowTextW, SW_HIDE, SW_SHOWNOACTIVATE,
-                WINDOW_EX_STYLE, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
-            };
-            struct TestWindow(HWND);
-            impl Drop for TestWindow {
-                fn drop(&mut self) {
-                    unsafe {
-                        let _ = DestroyWindow(self.0);
-                    }
-                }
-            }
+            let _lock = lock_native_window_tests();
             let title = format!("shun-association-test-{}", std::process::id());
-            let title_wide = wide(&title);
             let mut item = item();
             item.name = title.clone();
             let app = exe_stem(std::env::current_exe().unwrap().to_str().unwrap());
@@ -787,29 +964,14 @@ mod windows_impl {
             };
             let vars = std::collections::HashMap::new();
             let spec = spec_for(&item, &app, &window);
-            let create = || {
-                TestWindow(unsafe {
-                    CreateWindowExW(
-                        WINDOW_EX_STYLE::default(),
-                        w!("STATIC"),
-                        PCWSTR(title_wide.as_ptr()),
-                        WS_OVERLAPPEDWINDOW | WS_VISIBLE,
-                        0,
-                        0,
-                        100,
-                        100,
-                        None,
-                        None,
-                        None,
-                        None,
-                    )
-                    .unwrap()
-                })
-            };
-            let first = create();
+            let marker = spec.window_marker().unwrap().to_owned();
+            let first = create_test_window(&title);
             let raw = first.0 .0 as isize;
-            assert_eq!(select(&enumerate(&spec).unwrap()), Selection::Bind(raw));
-            let second = create();
+            assert_eq!(
+                select(&enumerate(&spec).unwrap(), spec.tracks_window()),
+                Selection::Bind(raw)
+            );
+            let second = create_test_window(&title);
             unsafe {
                 let mut first_pid = 0;
                 let mut second_pid = 0;
@@ -818,22 +980,32 @@ mod windows_impl {
                 assert_eq!(first_pid, second_pid);
             }
             let ambiguous = enumerate(&spec).unwrap();
-            assert!(matches!(select(&ambiguous), Selection::First(_)));
-            assert_eq!(discover(&ambiguous), None);
+            assert!(matches!(
+                select(&ambiguous, spec.tracks_window()),
+                Selection::First(_)
+            ));
+            assert_eq!(
+                discover(&ambiguous, spec.tracks_window()),
+                DiscoveryAction::Continue
+            );
             unsafe {
-                set_marker(first.0, &spec.marker).unwrap();
+                set_marker(first.0, &marker).unwrap();
                 SetWindowTextW(first.0, w!("another tab")).unwrap();
             }
-            assert_eq!(select(&enumerate(&spec).unwrap()), Selection::Tracked(raw));
+            assert_eq!(
+                select(&enumerate(&spec).unwrap(), spec.tracks_window()),
+                Selection::Tracked(raw)
+            );
             // Rebuild lookup inputs: no in-memory HWND survives a simulated restart.
             let mut edited_vars = vars.clone();
             edited_vars.insert("unrelated".into(), "value".into());
             item.completion_list = vec!["changed completion".into()];
             let restarted = spec_for(&item, &app, &window);
+            let restarted_marker = restarted.window_marker().unwrap().to_owned();
             // Config reload with unrelated vars still finds the drifted window.
             super::super::activate_or_launch(&item, window, false, &edited_vars).unwrap();
             assert_eq!(
-                select(&enumerate(&restarted).unwrap()),
+                select(&enumerate(&restarted).unwrap(), restarted.tracks_window()),
                 Selection::Tracked(raw)
             );
             // Retarget the same entry to the other window after a config reload.
@@ -849,13 +1021,16 @@ mod windows_impl {
             };
             let retargeted = spec_for(&retargeted_item, &app, &retargeted_window);
             assert_eq!(
-                select(&enumerate(&retargeted).unwrap()),
+                select(&enumerate(&retargeted).unwrap(), retargeted.tracks_window()),
                 Selection::Bind(second.0 .0 as isize)
             );
             unsafe {
                 SetWindowTextW(first.0, w!("excluded tab")).unwrap();
             }
-            assert_eq!(select(&enumerate(&restarted).unwrap()), Selection::Blocked);
+            assert_eq!(
+                select(&enumerate(&restarted).unwrap(), restarted.tracks_window()),
+                Selection::Blocked
+            );
             let mut launched = false;
             super::super::resolve_outcome(activate(&restarted, false), &item.name, || {
                 launched = true;
@@ -867,7 +1042,10 @@ mod windows_impl {
                 SetWindowTextW(first.0, w!("another tab")).unwrap();
                 let _ = ShowWindow(first.0, SW_HIDE);
             }
-            assert_eq!(select(&enumerate(&restarted).unwrap()), Selection::Blocked);
+            assert_eq!(
+                select(&enumerate(&restarted).unwrap(), restarted.tracks_window()),
+                Selection::Blocked
+            );
             assert!(matches!(
                 activate(&restarted, false).unwrap(),
                 ActivateOutcome::ActionFailed(_)
@@ -877,21 +1055,245 @@ mod windows_impl {
             }
             drop(second);
             drop(first);
-            let replacement = create();
+            let replacement = create_test_window(&title);
             let replacement_raw = replacement.0 .0 as isize;
-            assert!(!unsafe { has_marker(replacement.0, &restarted.marker) });
+            assert!(!unsafe { has_marker(replacement.0, &restarted_marker) });
             assert_eq!(
-                select(&enumerate(&restarted).unwrap()),
+                select(&enumerate(&restarted).unwrap(), restarted.tracks_window()),
                 Selection::Bind(replacement_raw)
             );
             unsafe {
-                set_marker(replacement.0, &restarted.marker).unwrap();
+                set_marker(replacement.0, &restarted_marker).unwrap();
                 SetWindowTextW(replacement.0, w!("replacement tab")).unwrap();
             }
             assert_eq!(
-                select(&enumerate(&restarted).unwrap()),
+                select(&enumerate(&restarted).unwrap(), restarted.tracks_window()),
                 Selection::Tracked(replacement_raw)
             );
+        }
+
+        #[test]
+        fn native_exclusion_only_preserves_tracked_safeguards() {
+            let _lock = lock_native_window_tests();
+            let title = format!("shun-exclude-only-test-{}", std::process::id());
+            let mut item = item();
+            item.name = title.clone();
+            let app = exe_stem(std::env::current_exe().unwrap().to_str().unwrap());
+            let window = super::super::WindowMatch {
+                app: Some(&app),
+                title: None,
+                title_exclude: Some("excluded"),
+            };
+            let spec = spec_for(&item, &app, &window);
+            assert!(spec.tracks_window());
+            let marker = spec.window_marker().unwrap().to_owned();
+
+            let first = create_test_window(&title);
+            let first_raw = first.0 .0 as isize;
+            assert_eq!(
+                select(&enumerate(&spec).unwrap(), spec.tracks_window()),
+                Selection::Bind(first_raw)
+            );
+            assert!(matches!(
+                activate(&spec, false).unwrap(),
+                ActivateOutcome::Activated
+            ));
+            assert!(unsafe { has_marker(first.0, &marker) });
+
+            // Add another eligible window of the same executable.
+            let second = create_test_window(&format!("{title}-second"));
+            assert_eq!(
+                select(&enumerate(&spec).unwrap(), spec.tracks_window()),
+                Selection::Tracked(first_raw)
+            );
+
+            // Excluded tracked window must block instead of silently selecting `second` or launching.
+            unsafe {
+                SetWindowTextW(first.0, w!("excluded-window")).unwrap();
+            }
+            assert_eq!(
+                select(&enumerate(&spec).unwrap(), spec.tracks_window()),
+                Selection::Blocked
+            );
+            let mut launched = false;
+            let outcome = activate(&spec, false);
+            assert!(matches!(outcome, Ok(ActivateOutcome::ActionFailed(_))));
+            super::super::resolve_outcome(outcome, &item.name, || {
+                launched = true;
+                Ok(())
+            })
+            .unwrap();
+            assert!(!launched);
+
+            // Hidden tracked window must also block instead of selecting `second` or launching.
+            unsafe {
+                SetWindowTextW(first.0, PCWSTR(wide(&title).as_ptr())).unwrap();
+                let _ = ShowWindow(first.0, SW_HIDE);
+            }
+            assert_eq!(
+                select(&enumerate(&spec).unwrap(), spec.tracks_window()),
+                Selection::Blocked
+            );
+            let mut launched = false;
+            let outcome = activate(&spec, false);
+            assert!(matches!(outcome, Ok(ActivateOutcome::ActionFailed(_))));
+            super::super::resolve_outcome(outcome, &item.name, || {
+                launched = true;
+                Ok(())
+            })
+            .unwrap();
+            assert!(!launched);
+
+            // Multiple marked windows must be Ambiguous rather than guessing.
+            unsafe {
+                let _ = ShowWindow(first.0, SW_SHOWNOACTIVATE);
+                set_marker(second.0, &marker).unwrap();
+            }
+            assert_eq!(
+                select(&enumerate(&spec).unwrap(), spec.tracks_window()),
+                Selection::Ambiguous
+            );
+            assert!(matches!(
+                activate(&spec, false).unwrap(),
+                ActivateOutcome::ActionFailed(_)
+            ));
+        }
+
+        #[test]
+        fn native_app_wide_ignores_stale_markers_selects_eligible_and_never_marks() {
+            let _lock = lock_native_window_tests();
+            let title = format!("shun-app-wide-repro-{}", std::process::id());
+            let mut item = item();
+            item.name = title.clone();
+            let app = exe_stem(std::env::current_exe().unwrap().to_str().unwrap());
+            let window = super::super::WindowMatch {
+                app: Some(&app),
+                title: None,
+                title_exclude: None,
+            };
+            let spec = spec_for(&item, &app, &window);
+            assert!(!spec.tracks_window());
+            assert!(spec.window_marker().is_none());
+
+            // Regression (#339): hidden legacy-marked window + visible eligible same-exe window.
+            let hidden = create_test_window(&format!("{title}-hidden"));
+            let visible = create_test_window(&format!("{title}-visible"));
+            let visible_raw = visible.0 .0 as isize;
+            unsafe {
+                set_marker(hidden.0, &spec.pending_key).unwrap();
+                let _ = ShowWindow(hidden.0, SW_HIDE);
+            }
+            let cands = enumerate(&spec).unwrap();
+            assert_eq!(cands.len(), 1);
+            assert_eq!(cands[0].hwnd, visible_raw);
+            assert!(!cands[0].marked);
+            assert_eq!(
+                select(&cands, spec.tracks_window()),
+                Selection::First(visible_raw)
+            );
+            unsafe {
+                let _ = ShowWindow(visible.0, SW_MINIMIZE);
+                assert!(IsIconic(visible.0).as_bool());
+            }
+            assert!(matches!(
+                activate(&spec, false).unwrap(),
+                ActivateOutcome::Activated
+            ));
+            assert!(!unsafe { IsIconic(visible.0).as_bool() });
+            // The invalid launch command makes any accidental launch observable as an error.
+            super::super::activate_or_launch(&item, window, false, &Default::default()).unwrap();
+            assert!(!unsafe { has_marker(visible.0, &spec.pending_key) });
+            // Enumeration is read-only: legacy property on hidden window is ignored, not mutated.
+            assert!(unsafe { has_marker(hidden.0, &spec.pending_key) });
+
+            // Visible stale marker + unmarked window, and multiple stale markers.
+            unsafe {
+                let _ = ShowWindow(hidden.0, SW_SHOWNOACTIVATE);
+            }
+            let both_visible = enumerate(&spec).unwrap();
+            assert_eq!(both_visible.len(), 2);
+            assert!(both_visible.iter().all(|c| !c.marked));
+            assert!(matches!(
+                select(&both_visible, spec.tracks_window()),
+                Selection::First(_)
+            ));
+            assert!(matches!(
+                activate(&spec, false).unwrap(),
+                ActivateOutcome::Activated
+            ));
+            assert!(!unsafe { has_marker(visible.0, &spec.pending_key) });
+
+            unsafe {
+                set_marker(visible.0, &spec.pending_key).unwrap();
+            }
+            let both_stale = enumerate(&spec).unwrap();
+            assert_eq!(both_stale.len(), 2);
+            assert!(both_stale.iter().all(|c| !c.marked));
+            assert!(matches!(
+                select(&both_stale, spec.tracks_window()),
+                Selection::First(_)
+            ));
+            assert!(matches!(
+                activate(&spec, false).unwrap(),
+                ActivateOutcome::Activated
+            ));
+
+            // Single unmarked visible window -> First (never Bind, writes no marker).
+            drop(visible);
+            drop(hidden);
+            let single = create_test_window(&format!("{title}-single"));
+            let single_raw = single.0 .0 as isize;
+            assert_eq!(
+                select(&enumerate(&spec).unwrap(), spec.tracks_window()),
+                Selection::First(single_raw)
+            );
+            assert!(matches!(
+                activate(&spec, false).unwrap(),
+                ActivateOutcome::Activated
+            ));
+            assert!(!unsafe { has_marker(single.0, &spec.pending_key) });
+
+            // Zero eligible windows (only a hidden legacy-marked window) -> NotFound (may launch).
+            unsafe {
+                set_marker(single.0, &spec.pending_key).unwrap();
+                let _ = ShowWindow(single.0, SW_HIDE);
+            }
+            let none_visible = enumerate(&spec).unwrap();
+            assert!(none_visible.is_empty());
+            assert_eq!(select(&none_visible, spec.tracks_window()), Selection::None);
+            assert!(matches!(
+                activate(&spec, false).unwrap(),
+                ActivateOutcome::NotFound
+            ));
+        }
+
+        #[test]
+        fn native_app_wide_discovery_suppresses_duplicates_and_finishes_without_marking() {
+            let _lock = lock_native_window_tests();
+            let title = format!("shun-app-wide-discovery-{}", std::process::id());
+            let mut item = item();
+            item.name = title.clone();
+            let app = exe_stem(std::env::current_exe().unwrap().to_str().unwrap());
+            let window = super::super::WindowMatch {
+                app: Some(&app),
+                title: None,
+                title_exclude: None,
+            };
+            let vars = std::collections::HashMap::new();
+            let spec = spec_for(&item, &app, &window);
+            let pending_key = spec.pending_key.clone();
+
+            // Hold EntryGuard as if a launch just started; duplicate press is suppressed.
+            let guard = EntryGuard::acquire(&pending_key).unwrap();
+            assert!(super::super::activate_or_launch(&item, window, false, &vars).is_ok());
+
+            // App opens two eligible windows: app-wide discovery must finish promptly without marking.
+            let first = create_test_window(&format!("{title}-1"));
+            let second = create_test_window(&format!("{title}-2"));
+            discover_after_launch(spec, guard);
+            assert!(EntryGuard::acquire(&pending_key).is_some());
+            assert!(!unsafe { has_marker(first.0, &pending_key) });
+            assert!(!unsafe { has_marker(second.0, &pending_key) });
         }
     }
 }
