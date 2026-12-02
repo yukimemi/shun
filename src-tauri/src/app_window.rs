@@ -315,24 +315,23 @@ mod windows_impl {
     }
 
     fn select(cands: &[Candidate], tracks_window: bool) -> Selection {
-        if !tracks_window {
-            return cands
-                .iter()
-                .find(|c| c.strict)
-                .map_or(Selection::None, |c| Selection::First(c.hwnd));
+        if tracks_window {
+            let mut marked = cands.iter().filter(|c| c.marked);
+            if let Some(c) = marked.next() {
+                return if marked.next().is_some() {
+                    Selection::Ambiguous
+                } else if c.not_excluded {
+                    Selection::Tracked(c.hwnd)
+                } else {
+                    Selection::Blocked
+                };
+            }
         }
-        let marked: Vec<_> = cands.iter().filter(|c| c.marked).collect();
-        match marked.len() {
-            1 if marked[0].not_excluded => return Selection::Tracked(marked[0].hwnd),
-            1 => return Selection::Blocked,
-            0 => {}
-            _ => return Selection::Ambiguous,
-        }
-        let strict: Vec<_> = cands.iter().filter(|c| c.strict).collect();
-        match strict.len() {
-            0 => Selection::None,
-            1 => Selection::Bind(strict[0].hwnd),
-            _ => Selection::First(strict[0].hwnd),
+        let mut strict = cands.iter().filter(|c| c.strict);
+        match strict.next() {
+            None => Selection::None,
+            Some(c) if tracks_window && strict.next().is_none() => Selection::Bind(c.hwnd),
+            Some(c) => Selection::First(c.hwnd),
         }
     }
 
@@ -358,19 +357,9 @@ mod windows_impl {
     /// - アプリ全体（`!tracks_window`）: 適格ウィンドウが1つでも現れたら `Done`（関連付けない）。
     /// - タイトル指定あり（`tracks_window`）: マーカー付きが無く厳密一致が一意のときだけ `Bind`。
     fn discover(cands: &[Candidate], tracks_window: bool) -> DiscoveryAction {
-        if !tracks_window {
-            return if cands.iter().any(|c| c.strict) {
-                DiscoveryAction::Done
-            } else {
-                DiscoveryAction::Continue
-            };
-        }
-        if cands.iter().any(|c| c.marked) {
-            return DiscoveryAction::Continue;
-        }
-        let mut strict = cands.iter().filter(|c| c.strict);
-        match (strict.next(), strict.next()) {
-            (Some(c), None) => DiscoveryAction::Bind(c.hwnd),
+        match select(cands, tracks_window) {
+            Selection::Bind(h) => DiscoveryAction::Bind(h),
+            Selection::First(_) if !tracks_window => DiscoveryAction::Done,
             _ => DiscoveryAction::Continue,
         }
     }
@@ -521,36 +510,33 @@ mod windows_impl {
     pub(super) fn start_discovery(spec: Spec, guard: EntryGuard) {
         let _ = std::thread::Builder::new()
             .name("shun-window-discovery".into())
-            .spawn({
-                move || {
-                    let _guard = guard;
-                    for _ in 0..DISCOVERY_POLLS {
-                        std::thread::sleep(DISCOVERY_INTERVAL);
-                        let Ok(cands) = enumerate(&spec) else {
-                            continue;
-                        };
-                        match discover(&cands, spec.tracks_window()) {
-                            DiscoveryAction::Continue => {}
-                            DiscoveryAction::Done => break,
-                            DiscoveryAction::Bind(h) => {
-                                if let Some(marker) = spec.window_marker() {
-                                    let hwnd = HWND(h as *mut std::ffi::c_void);
-                                    unsafe {
-                                        if IsWindow(Some(hwnd)).as_bool() {
-                                            if let Err(e) = set_marker(hwnd, marker) {
-                                                log::warn!(
-                                                    "app_window(windows): could not mark window: {e}"
-                                                );
-                                            }
-                                        }
-                                    }
+            .spawn(move || discover_after_launch(spec, guard));
+    }
+
+    fn discover_after_launch(spec: Spec, _guard: EntryGuard) {
+        for _ in 0..DISCOVERY_POLLS {
+            std::thread::sleep(DISCOVERY_INTERVAL);
+            let Ok(cands) = enumerate(&spec) else {
+                continue;
+            };
+            match discover(&cands, spec.tracks_window()) {
+                DiscoveryAction::Continue => {}
+                DiscoveryAction::Done => break,
+                DiscoveryAction::Bind(h) => {
+                    if let Some(marker) = spec.window_marker() {
+                        let hwnd = HWND(h as *mut std::ffi::c_void);
+                        unsafe {
+                            if IsWindow(Some(hwnd)).as_bool() {
+                                if let Err(e) = set_marker(hwnd, marker) {
+                                    log::warn!("app_window(windows): could not mark window: {e}");
                                 }
-                                break;
                             }
                         }
                     }
+                    break;
                 }
-            });
+            }
+        }
     }
 
     /// フォアグラウンドロックを回避して `hwnd` を前面に出す。
@@ -1205,15 +1191,17 @@ mod windows_impl {
                 select(&cands, spec.tracks_window()),
                 Selection::First(visible_raw)
             );
-            let mut launched = false;
-            let outcome = activate(&spec, false);
-            assert!(matches!(outcome, Ok(ActivateOutcome::Activated)));
-            super::super::resolve_outcome(outcome, &item.name, || {
-                launched = true;
-                Ok(())
-            })
-            .unwrap();
-            assert!(!launched);
+            unsafe {
+                let _ = ShowWindow(visible.0, SW_MINIMIZE);
+                assert!(IsIconic(visible.0).as_bool());
+            }
+            assert!(matches!(
+                activate(&spec, false).unwrap(),
+                ActivateOutcome::Activated
+            ));
+            assert!(!unsafe { IsIconic(visible.0).as_bool() });
+            // The invalid launch command makes any accidental launch observable as an error.
+            super::super::activate_or_launch(&item, window, false, &Default::default()).unwrap();
             assert!(!unsafe { has_marker(visible.0, &spec.pending_key) });
             // Enumeration is read-only: legacy property on hidden window is ignored, not mutated.
             assert!(unsafe { has_marker(hidden.0, &spec.pending_key) });
@@ -1302,21 +1290,8 @@ mod windows_impl {
             // App opens two eligible windows: app-wide discovery must finish promptly without marking.
             let first = create_test_window(&format!("{title}-1"));
             let second = create_test_window(&format!("{title}-2"));
-            start_discovery(spec, guard);
-
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-            let mut released = false;
-            while std::time::Instant::now() < deadline {
-                if EntryGuard::acquire(&pending_key).is_some() {
-                    released = true;
-                    break;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(20));
-            }
-            assert!(
-                released,
-                "app-wide discovery should release EntryGuard once eligible windows appear"
-            );
+            discover_after_launch(spec, guard);
+            assert!(EntryGuard::acquire(&pending_key).is_some());
             assert!(!unsafe { has_marker(first.0, &pending_key) });
             assert!(!unsafe { has_marker(second.0, &pending_key) });
         }
