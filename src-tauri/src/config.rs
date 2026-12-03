@@ -645,6 +645,14 @@ pub fn extra_config_files() -> Vec<PathBuf> {
 /// recursively resolved instead of kept raw, deferred variables are rejected in control blocks
 /// (`{% if args %}`), Tera 2 breaks Tera 1 `args_list.0` and launch-time `now()`, and a single
 /// broken file aborts the whole load instead of returning per-file warnings with recovery.
+///
+/// v0.8.0 adds merge-before-render and recovery, but still rejects independent
+/// roots sharing a filesystem identity as include cycles. Its decoded string
+/// renderer also suppresses expansion that introduces an indirect runtime
+/// expression and renders comment-only strings, unlike the native loader.
+/// Preserve the existing loader until these behaviors are configurable.
+/// Merge-before-render also requires valid TOML: document-level template blocks
+/// and templated keys are unsupported; per-source rendering is not equivalent.
 pub(crate) fn load_config_from_dir(dir: &Path) -> (Config, Vec<(String, String)>) {
     let mut warnings: Vec<(String, String)> = Vec::new();
     let path = dir.join("config.toml");
@@ -1711,6 +1719,43 @@ b = "{{ vars.a }} world"
             cfg.vars.get("b").map(String::as_str),
             Some("{{ vars.a }} world")
         );
+    }
+
+    #[test]
+    fn load_config_from_dir_expands_indirect_runtime_templates_once() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("config.toml"),
+            r#"
+[vars]
+runtime = "{{ args }}"
+
+[[apps]]
+name = "literal {# comment #}"
+path = "prefix {{ vars.runtime }}"
+"#,
+        )
+        .unwrap();
+
+        let (cfg, warnings) = load_config_from_dir(dir.path());
+        assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
+        assert_eq!(cfg.apps[0].name, "literal {# comment #}");
+        assert_eq!(cfg.apps[0].path, "prefix {{ args }}");
+        assert_eq!(cfg.vars["runtime"], "{{ args }}");
+    }
+
+    #[test]
+    fn load_config_from_dir_appends_independent_roots_with_same_file_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("config.toml");
+        let alias = dir.path().join("config.alias.toml");
+        std::fs::write(&base, "[[apps]]\nname = 'Tool'\npath = 'tool'\n").unwrap();
+        std::fs::hard_link(&base, &alias).unwrap();
+
+        let (cfg, warnings) = load_config_from_dir(dir.path());
+        assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
+        assert_eq!(cfg.apps.len(), 2);
+        assert!(cfg.apps.iter().all(|app| app.name == "Tool"));
     }
 
     #[test]
