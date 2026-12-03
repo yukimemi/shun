@@ -539,7 +539,11 @@ Merge rules:
 |---|---|
 | `apps`, `scan_dirs`, `overrides` | Entries are **appended** |
 | `search_mode`, `sort_order`, `hide_on_blur`, `auto_start`, `font_size`, `opacity`, `monitor`, etc. | Local value **overrides** (only when explicitly set) |
-| `[keybindings]`, `[theme]`, `[log]` | **Per-field override** — only specified keys are overridden |
+| `[keybindings]`, `[theme]`, `[log]`, `[vars]` | **Per-field override** — only specified keys are overridden |
+
+Config files must be valid TOML before templates are evaluated. Load-time rendering uses the final merged `[vars]`, `env`, and `os` to expand decoded string values; `[vars]` itself stays raw. Launch-time templates continue to use Tera 1, including `args_list.0`, `file_*`, and `now()`.
+
+Document-level template blocks (for example, `{% if %}` around a table) and templated TOML keys are not supported. The proposed teravars 0.8.0 merge-before-render loader has the same limitation; rendering whole documents before merging would change existing template behavior. That migration is blocked on compatibility, so teravars-style `include` directives are not supported yet. Use `config.*.toml` override files instead.
 
 </details>
 

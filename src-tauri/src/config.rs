@@ -1722,6 +1722,40 @@ b = "{{ vars.a }} world"
     }
 
     #[test]
+    fn load_config_from_dir_rejects_document_level_blocks_and_recovers() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("config.toml"), "window_width = 700\n").unwrap();
+        std::fs::write(
+            dir.path().join("config.block.toml"),
+            "{% if os == \"never\" %}\n[[apps]]\nname = \"x\"\npath = \"y\"\n{% endif %}\n",
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("config.local.toml"), "max_items = 3\n").unwrap();
+
+        let (cfg, warnings) = load_config_from_dir(dir.path());
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert_eq!(warnings[0].0, "config.block.toml");
+        assert!(cfg.apps.is_empty());
+        assert_eq!(cfg.window_width, 700);
+        assert_eq!(cfg.max_items, 3);
+    }
+
+    #[test]
+    fn load_config_from_dir_does_not_render_templated_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("config.toml"),
+            "[vars]\nkey = \"name\"\n\"{{ vars.key }}\" = \"value\"\n",
+        )
+        .unwrap();
+
+        let (cfg, warnings) = load_config_from_dir(dir.path());
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(cfg.vars["{{ vars.key }}"], "value");
+        assert!(!cfg.vars.contains_key("name"));
+    }
+
+    #[test]
     fn load_config_from_dir_expands_indirect_runtime_templates_once() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
