@@ -1,25 +1,13 @@
 name: Record native demo
 
 on:
-  pull_request:
-    paths:
-      - '.github/workflows/demo.yml'
-      - 'tools/demo/**'
-      - 'tools/check-tauri-versions.mjs'
-      - 'src/**'
-      - 'src-tauri/**'
-      - 'static/**'
-      - 'package*.json'
-      - 'svelte.config.js'
-      - 'vite.config.js'
-      - 'jsconfig.json'
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: demo-${{ github.event.pull_request.number || github.ref }}
+  group: demo-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -27,7 +15,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     env:
-      SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+      SOURCE_SHA: ${{ github.sha }}
     steps:
       - uses: actions/checkout@v6
         with:
