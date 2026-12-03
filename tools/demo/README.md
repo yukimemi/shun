@@ -30,9 +30,9 @@ Before publishing a regenerated GIF, review it at the README display width (640 
 
 ## GitHub Actions recording
 
-The `Record native demo` workflow (`.github/workflows/demo.yml`) is manually dispatched from the Actions tab. Native OCR has not yet been demonstrated reliable enough for automatic PR checks, so unrelated PRs are not marked unstable by recording failures. Select the branch to record; the workflow checks out the exact dispatch SHA and runs the same Docker recorder on `ubuntu-latest`, without host desktop access or personal configuration.
+The `Record native demo` workflow (`.github/workflows/demo.yml`) runs automatically on pull requests changing the recorder (`tools/demo/**`), the workflow itself, or `tools/check-tauri-versions.mjs`. It can also be dispatched manually from the Actions tab. Native OCR has not yet been demonstrated reliable enough for general PR checks, so unrelated PRs are not marked unstable by recording failures. The workflow checks out the exact PR head or dispatch SHA and runs the same Docker recorder on `ubuntu-latest`, without host desktop access or personal configuration.
 
-Dispatch the workflow for the intended branch and download the artifacts after it succeeds:
+Find the automatic run for a demo-tooling PR, or dispatch the workflow for the intended branch, and download the artifacts after it succeeds:
 
 ```sh
 gh run list --workflow demo.yml --branch <branch>
@@ -44,4 +44,4 @@ The artifacts are named `shun-demo-<source-sha>-<run-attempt>` (verified GIF) an
 
 Confirm provenance matches the intended source revision. Compare the artifact ID and digest with the run's artifact metadata (`gh api repos/{owner}/{repo}/actions/runs/<run-id>/artifacts`) and compare the downloaded GIF's SHA-256 with `gif.sha256`. Inspect the animation and review stills at 640 px width using the checklist above. Verify looping and the 720×420 dimensions, duration and 2,000,000-byte limit. Only after these checks, copy the downloaded `shun.gif` unchanged into `docs/demo/shun.gif` and submit it for review, recording the run ID, SHA and visual findings.
 
-Before publishing a replacement GIF, dispatch the workflow for the candidate branch. Confirm all 13 numbered scenes and the additional reset-after-args screenshot; if any fail, inspect the review artifact and correct the failure on the recording branch. After the successful recording and provenance checks above, submit the unchanged GIF and remove the temporary wording in the root README for review.
+Before publishing a replacement GIF, use the automatic workflow run for the candidate branch or dispatch it manually if no run was triggered. Confirm all 13 numbered scenes and the additional reset-after-args screenshot; if any fail, inspect the review artifact and correct the failure on the recording branch. After the successful recording and provenance checks above, submit the unchanged GIF and remove the temporary wording in the root README for review.

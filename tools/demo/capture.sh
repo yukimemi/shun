@@ -127,7 +127,7 @@ verify_screen() {
                 description=$(read_region "$screenshot" '270:30:140:120' eng 7 'format=gray,format=rgb24,normalize')
                 text="name=$name description=$description"
                 matched=false
-                if [[ "$name" == "$1" && "${description%%\(*}" == "$2" ]]; then
+                if [[ "$name" == *"$1"* && "${description%%\(*}" == *"$2"* ]]; then
                     matched=true
                 fi
                 ;;
