@@ -6,13 +6,6 @@ on:
       - '.github/workflows/demo.yml'
       - 'tools/demo/**'
       - 'tools/check-tauri-versions.mjs'
-      - 'src/**'
-      - 'src-tauri/**'
-      - 'static/**'
-      - 'package*.json'
-      - 'svelte.config.js'
-      - 'vite.config.js'
-      - 'jsconfig.json'
   workflow_dispatch:
 
 permissions:

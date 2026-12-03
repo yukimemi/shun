@@ -119,6 +119,18 @@ verify_screen() {
                 fi
                 text="input=$input candidate=$candidate preview=$preview"
                 ;;
+            scene-09|scene-12)
+                # The selected slash-command description is too faint for sparse
+                # page OCR. Read the name and description separately.
+                local name description
+                name=$(read_region "$screenshot" '105:30:30:120' eng 7)
+                description=$(read_region "$screenshot" '270:30:140:120' eng 7 'format=gray,format=rgb24,normalize')
+                text="name=$name description=$description"
+                matched=false
+                if [[ "$name" == *"$1"* && "${description%%\(*}" == *"$2"* ]]; then
+                    matched=true
+                fi
+                ;;
             *)
                 ffmpeg -hide_banner -loglevel error -y -filter_threads 1 -i "$screenshot" -vf 'scale=1440:840:flags=lanczos' "$root/check.png"
                 text=$(ocr "$root/check.png" eng+jpn 11)
@@ -136,14 +148,19 @@ verify_screen() {
             sleep "$dwell"
             return
         fi
-        sleep .3
+        # Avoid repeatedly sampling the same phase of the blinking input caret.
+        if ((attempt % 2)); then
+            sleep .7
+        else
+            sleep .3
+        fi
     done
     printf 'Scene missing visible text: %s\nOCR: %s\n' "$*" "$text" >&2
     return 1
 }
 read_region() {
     ffmpeg -hide_banner -loglevel error -y -filter_threads 1 -i "$1" \
-        -vf "crop=$2,scale=iw*4:ih*4:flags=lanczos,format=gray,negate" "$root/region.png"
+        -vf "crop=$2${5:+,$5},scale=iw*4:ih*4:flags=lanczos,format=gray,negate" "$root/region.png"
     ocr "$root/region.png" "$3" "$4"
 }
 show() { shun show; focus; settle; }
@@ -173,7 +190,7 @@ key ctrl+shift+p
 scene 3 giji 議事録 meetingnotes demochecklist
 show
 type_text /theme
-scene 0 /theme current:
+scene 0 /theme current:catppuccin-mocha
 key Tab
 scene 0 /theme catppuccin
 type_text nord
