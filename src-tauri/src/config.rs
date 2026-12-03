@@ -653,6 +653,8 @@ pub fn extra_config_files() -> Vec<PathBuf> {
 /// Preserve the existing loader until these behaviors are configurable.
 /// Merge-before-render also requires valid TOML: document-level template blocks
 /// and templated keys are unsupported; per-source rendering is not equivalent.
+/// The pinned dev-dependency probes below reproduce these differences against
+/// the published loader without changing the production dependency graph.
 pub(crate) fn load_config_from_dir(dir: &Path) -> (Config, Vec<(String, String)>) {
     let mut warnings: Vec<(String, String)> = Vec::new();
     let path = dir.join("config.toml");
@@ -870,6 +872,141 @@ fn merge_local_config(base: &mut Config, local_content: &str) -> Result<(), Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn teravars_report(dir: &Path) -> teravars::LoadReport {
+        use teravars::{DiscoveryErrors, DiscoveryFileType, DiscoveryOptions, MergePolicy};
+
+        let paths = teravars::discover_config_files_with(
+            dir,
+            &DiscoveryOptions {
+                allow_empty_extra: true,
+                file_type: DiscoveryFileType::AnyEntry,
+                errors: DiscoveryErrors::Ignore,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut options = teravars::LoadOptions::new()
+            .with_render_mode(teravars::RenderMode::MergeBeforeRender)
+            .default_merge_policy(MergePolicy::Replace)
+            .preserve_unresolved(true)
+            .recover_errors(true)
+            .defer("args")
+            .defer("args_list")
+            .defer_prefix("file_")
+            .defer_function("now");
+        for key in APPEND_KEYS {
+            options = options.merge_policy(*key, MergePolicy::AppendArray);
+        }
+        for key in TABLE_MERGE_KEYS {
+            options = options.merge_policy(*key, MergePolicy::ShallowTable);
+        }
+        let mut ctx = teravars::Context::new();
+        ctx.insert("os", std::env::consts::OS);
+        ctx.insert("env", &std::env::vars().collect::<HashMap<_, _>>());
+        teravars::load_merged_report(paths, &mut teravars::Engine::new(), &ctx, &options)
+    }
+
+    #[test]
+    fn teravars_nested_includes_use_final_vars_and_include_first_precedence() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir(root.join("nested")).unwrap();
+        std::fs::write(
+            root.join("nested/leaf.toml"),
+            "[[apps]]\nname = 'leaf'\npath = '{{ vars.dir }}/leaf'\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("nested/parent.toml"),
+            "include = ['leaf.toml']\nwindow_width = 800\n[[apps]]\nname = 'parent'\npath = 'parent'\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("config.toml"),
+            "include = ['nested/parent.toml']\nwindow_width = 700\n[vars]\ndir = '/base'\n[[apps]]\nname = 'base'\npath = 'base'\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("config.local.toml"), "[vars]\ndir = '/local'\n").unwrap();
+
+        let report = teravars_report(root);
+        assert!(report.error.is_none() && report.diagnostics.is_empty());
+        let cfg: Config = toml::Value::Table(report.rendered.merged.config)
+            .try_into()
+            .unwrap();
+        assert_eq!(cfg.window_width, 700);
+        assert_eq!(
+            cfg.apps.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(),
+            ["leaf", "parent", "base"]
+        );
+        assert_eq!(cfg.apps[0].path, "/local/leaf");
+    }
+
+    #[test]
+    fn teravars_failed_include_rolls_back_root_and_attributes_diagnostic() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let bad_root = root.join("config.a.toml");
+        let broken = root.join("broken.toml");
+        std::fs::write(root.join("config.toml"), "window_width = 700\n").unwrap();
+        std::fs::write(
+            root.join("good.toml"),
+            "window_width = 900\n[[apps]]\nname = 'good'\npath = 'good'\n",
+        )
+        .unwrap();
+        std::fs::write(&broken, "invalid = [").unwrap();
+        std::fs::write(&bad_root, "include = ['good.toml', 'broken.toml']\n").unwrap();
+        std::fs::write(
+            root.join("config.local.toml"),
+            "include = ['good.toml']\nmax_items = 3\n",
+        )
+        .unwrap();
+
+        let report = teravars_report(root);
+        assert!(report.error.is_none());
+        assert_eq!(report.diagnostics.len(), 1);
+        let diagnostic = &report.diagnostics[0];
+        assert!(diagnostic.recovered);
+        assert_eq!(diagnostic.location.source.as_path(), Some(broken.as_path()));
+        assert_eq!(
+            diagnostic.included_from[0].source.as_path(),
+            Some(bad_root.as_path())
+        );
+        let cfg: Config = toml::Value::Table(report.rendered.merged.config)
+            .try_into()
+            .unwrap();
+        assert_eq!(cfg.window_width, 900);
+        assert_eq!(cfg.max_items, 3);
+        assert_eq!(cfg.apps.len(), 1);
+        assert_eq!(cfg.apps[0].name, "good");
+    }
+
+    #[test]
+    fn teravars_rejects_cyclic_and_runtime_dependent_includes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("config.toml"), "window_width = 700\n").unwrap();
+        std::fs::write(root.join("config.a.toml"), "include = ['cycle.toml']\n").unwrap();
+        std::fs::write(root.join("cycle.toml"), "include = ['config.a.toml']\n").unwrap();
+        std::fs::write(
+            root.join("config.b.toml"),
+            "include = ['{{ args }}.toml']\n",
+        )
+        .unwrap();
+        let report = teravars_report(root);
+        assert!(report.error.is_none());
+        assert_eq!(report.diagnostics.len(), 2);
+        assert!(report.diagnostics.iter().all(|d| d.recovered));
+        assert_eq!(
+            report.rendered.merged.config["window_width"].as_integer(),
+            Some(700)
+        );
+        assert_eq!(report.diagnostics[0].included_from.len(), 2);
+        assert!(matches!(
+            report.diagnostics[1].kind,
+            teravars::DiagnosticKind::InvalidInclude(_)
+        ));
+    }
 
     // --- [log] ---
 
@@ -1776,6 +1913,13 @@ path = "prefix {{ vars.runtime }}"
         assert_eq!(cfg.apps[0].name, "literal {# comment #}");
         assert_eq!(cfg.apps[0].path, "prefix {{ args }}");
         assert_eq!(cfg.vars["runtime"], "{{ args }}");
+
+        let report = teravars_report(dir.path());
+        assert!(report.error.is_none() && report.diagnostics.is_empty());
+        let app = &report.rendered.merged.config["apps"][0];
+        // These are v0.8.0 incompatibilities, not the desired shun behavior.
+        assert_eq!(app["name"].as_str(), Some("literal "));
+        assert_eq!(app["path"].as_str(), Some("prefix {{ vars.runtime }}"));
     }
 
     #[test]
@@ -1790,6 +1934,22 @@ path = "prefix {{ vars.runtime }}"
         assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
         assert_eq!(cfg.apps.len(), 2);
         assert!(cfg.apps.iter().all(|app| app.name == "Tool"));
+
+        let report = teravars_report(dir.path());
+        assert!(report.error.is_none());
+        assert_eq!(report.diagnostics.len(), 1);
+        assert!(report.diagnostics[0].recovered);
+        assert_eq!(
+            report.diagnostics[0].location.source.as_path(),
+            Some(alias.as_path())
+        );
+        assert_eq!(
+            report.rendered.merged.config["apps"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
     }
 
     #[test]
