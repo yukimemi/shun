@@ -468,8 +468,7 @@ fn loader_options() -> teravars::LoadOptions {
         .recover_errors(true)
         .independent_roots(true)
         .raw_vars_single_pass(true)
-        .preserve_comment_only(true)
-        .defer_function("now");
+        .preserve_comment_only(true);
     for name in crate::utils::LAUNCH_TIME_VARS {
         options = options.defer(*name);
     }
@@ -480,6 +479,43 @@ fn loader_options() -> teravars::LoadOptions {
         options = options.merge_policy(*key, MergePolicy::ShallowTable);
     }
     options
+}
+
+fn loader_engine() -> teravars::Engine {
+    use teravars::{Kwargs, State, TeraError, TeraResult, Value};
+
+    // Keep Tera 1 builtin semantics rather than translating template text.
+    // Runtime variables defer the entire mixed string, including `now()`.
+    // Standalone `now()` historically runs at load.
+    let legacy = std::sync::Arc::new(tera::Tera::default());
+    let mut engine = teravars::Engine::new();
+    for name in ["as_str", "date"] {
+        let legacy = legacy.clone();
+        engine.tera_mut().register_filter(
+            name,
+            move |value: &Value, kwargs: Kwargs, _: &State| -> TeraResult<Value> {
+                let value = serde_json::to_value(value).map_err(TeraError::message)?;
+                let args = kwargs.deserialize()?;
+                let result = legacy
+                    .get_filter(name)
+                    .and_then(|filter| filter.filter(&value, &args))
+                    .map_err(TeraError::message)?;
+                Ok(Value::from_serializable(&result))
+            },
+        );
+    }
+    engine.register_function(
+        "now",
+        move |kwargs: Kwargs, _: &State| -> TeraResult<Value> {
+            let args = kwargs.deserialize()?;
+            let result = legacy
+                .get_function("now")
+                .and_then(|function| function.call(&args))
+                .map_err(TeraError::message)?;
+            Ok(Value::from_serializable(&result))
+        },
+    );
+    engine
 }
 
 /// 配列を追記するキー（mergeではなくappend）
@@ -571,7 +607,7 @@ fn teravars_report(dir: &Path) -> teravars::LoadReport {
     let mut ctx = teravars::Context::new();
     ctx.insert("os", std::env::consts::OS);
     ctx.insert("env", &std::env::vars().collect::<HashMap<_, _>>());
-    teravars::load_merged_report(paths, &mut teravars::Engine::new(), &ctx, &loader_options())
+    teravars::load_merged_report(paths, &mut loader_engine(), &ctx, &loader_options())
 }
 
 fn diagnostic_warning(diagnostic: teravars::LoadDiagnostic) -> (String, String) {
@@ -953,7 +989,7 @@ my_args_dir = "/tmp"
 [[apps]]
 name = "{{ vars.args }}"
 path = "{{ vars.file_path }}"
-args = ["{% for a in args_list %}{{ a }}{% endfor %}", "{% if file_ext %}x{% endif %}", "{{ now() }}", "{{ file_other | default(value='fallback') }}", "{{ argsx | default(value='fallback') }}", "{{ vars.my_args_dir }}"]
+args = ["{% for a in args_list %}{{ a }}{% endfor %}", "{% if file_ext %}x{% endif %}", "{{ now() }} {{ args }}", "{{ file_other | default(value='fallback') }}", "{{ argsx | default(value='fallback') }}", "{{ vars.my_args_dir }}"]
 "#,
         );
         assert_eq!(cfg.apps[0].name, "load");
@@ -963,10 +999,31 @@ args = ["{% for a in args_list %}{{ a }}{% endfor %}", "{% if file_ext %}x{% end
             "{% for a in args_list %}{{ a }}{% endfor %}"
         );
         assert_eq!(cfg.apps[0].args[1], "{% if file_ext %}x{% endif %}");
-        assert_eq!(cfg.apps[0].args[2], "{{ now() }}");
+        assert_eq!(cfg.apps[0].args[2], "{{ now() }} {{ args }}");
         assert_eq!(cfg.apps[0].args[3], "fallback");
         assert_eq!(cfg.apps[0].args[4], "fallback");
         assert_eq!(cfg.apps[0].args[5], "/tmp");
+    }
+
+    #[test]
+    fn tera1_load_time_builtins_remain_available() {
+        let cfg = apply_vars(
+            r#"
+[[apps]]
+name = "{{ 42 | as_str }}"
+path = "tool"
+[[apps]]
+name = "{{ now() }}"
+path = "tool"
+hotkey = '{{ now(utc=true) | date(format="%Y%m%d") }}'
+"#,
+        );
+        assert_eq!(cfg.apps[0].name, "42");
+        assert!(cfg.apps[1].name.contains('T'));
+        assert!(!cfg.apps[1].name.contains("{{"));
+        let date = cfg.apps[1].hotkey.as_deref().unwrap();
+        assert_eq!(date.len(), 8);
+        assert!(date.bytes().all(|b| b.is_ascii_digit()));
     }
 
     #[cfg(unix)]
