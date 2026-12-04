@@ -131,6 +131,20 @@ verify_screen() {
                     matched=true
                 fi
                 ;;
+            scene-13)
+                # After the Nord theme the light-on-dark result rows are misread
+                # (OCR saw only a stray glyph) by full-frame page OCR even though
+                # the screenshot shows the expected rows. Read the query and the
+                # result names separately, contrast-normalized and inverted.
+                local query rows
+                query=$(read_region "$screenshot" '200:40:30:65' eng 7 'format=gray,format=rgb24,normalize')
+                rows=$(read_region "$screenshot" '260:120:20:112' eng 6 'format=gray,format=rgb24,normalize')
+                text="query=$query rows=$rows"
+                matched=false
+                if [[ "$query" == *"$1"* && "$rows" == *"$2"* && "$rows" == *"$3"* ]]; then
+                    matched=true
+                fi
+                ;;
             *)
                 ffmpeg -hide_banner -loglevel error -y -filter_threads 1 -i "$screenshot" -vf 'scale=1440:840:flags=lanczos' "$root/check.png"
                 text=$(ocr "$root/check.png" eng+jpn 11)
