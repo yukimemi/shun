@@ -164,6 +164,7 @@ pub struct ResolvedLaunch {
     pub path: String,
     pub args: Vec<String>,
     pub workdir: Option<String>,
+    pub(crate) path_consumes_args: bool,
 }
 
 /// Render an item's launch-time templates and decide where `extra_args` go.
@@ -179,7 +180,14 @@ pub fn resolve_launch(
 ) -> ResolvedLaunch {
     let ctx = build_template_context(extra_args, vars, item.source_file.as_deref());
     let mut engine = Engine::new();
-    let (path, mut consumed) = render_field(&mut engine, &item.path, &ctx);
+    let (path, path_consumes_args) =
+        if extra_args.is_empty() && matches!(item.source, ItemSource::History) {
+            let history_ctx = build_template_context(&item.args, vars, item.source_file.as_deref());
+            render_field(&mut engine, &item.path, &history_ctx)
+        } else {
+            render_field(&mut engine, &item.path, &ctx)
+        };
+    let mut consumed = path_consumes_args;
     let mut args = Vec::with_capacity(item.args.len() + extra_args.len());
     for arg in &item.args {
         let (rendered, uses_args) = render_field(&mut engine, arg, &ctx);
@@ -197,6 +205,7 @@ pub fn resolve_launch(
         path,
         args,
         workdir,
+        path_consumes_args,
     }
 }
 
@@ -205,21 +214,21 @@ pub fn launch_with_extra(
     extra_args: Vec<String>,
     vars: &std::collections::HashMap<String, String>,
 ) -> Result<(), String> {
-    launch(&resolved_item(item, &extra_args, vars))
+    launch(&resolved_item(item, &extra_args, vars).0)
 }
 
 /// `item` with its templates rendered and `extra_args` placed by `resolve_launch`.
-fn resolved_item(
+pub(crate) fn resolved_item(
     item: &LaunchItem,
     extra_args: &[String],
     vars: &std::collections::HashMap<String, String>,
-) -> LaunchItem {
+) -> (LaunchItem, bool) {
     let resolved = resolve_launch(item, extra_args, vars);
     let mut item = item.clone();
     item.path = resolved.path;
     item.args = resolved.args;
     item.workdir = resolved.workdir;
-    item
+    (item, resolved.path_consumes_args)
 }
 
 /// The process-level effect of launching an item, before anything is executed.
@@ -1536,7 +1545,7 @@ mod tests {
         extra: &[&str],
         vars: &std::collections::HashMap<String, String>,
     ) -> (String, Vec<String>, Option<String>) {
-        let LaunchPlan::Spawn(cmd) = launch_plan(&resolved_item(item, &strings(extra), vars))
+        let LaunchPlan::Spawn(cmd) = launch_plan(&resolved_item(item, &strings(extra), vars).0)
         else {
             panic!("expected a spawned command");
         };
@@ -1631,57 +1640,102 @@ mod tests {
         assert_eq!(args, ["{{ args | urlencode }}", "{{.Names}}", "x"]);
     }
 
-    /// Child side of `launch_forwards_extra_args_to_a_real_child_process`: records the
-    /// arguments this very test binary received. A no-op unless the parent asks for it.
     #[test]
-    fn child_args_probe() {
-        if let Some(out) = std::env::var_os("SHUN_ARGS_PROBE_OUT") {
-            let received: Vec<String> = std::env::args().skip(1).collect();
-            std::fs::write(out, received.join("\n")).unwrap();
-        }
+    fn history_path_template_reuses_original_input() {
+        let mut item = launch_fixture("https://example.com/{{ args_list[0] }}", &[], None);
+        let extra = strings(&["query"]);
+        let (prepared, path_consumes_args) = resolved_item(&item, &extra, &Default::default());
+        assert!(path_consumes_args);
+        assert_eq!(prepared.path, "https://example.com/query");
+        assert!(prepared.args.is_empty());
+        item.source = ItemSource::History;
+        item.args = extra;
+        let (replayed, _) = resolved_item(&item, &[], &Default::default());
+        assert_eq!(replayed.path, prepared.path);
     }
 
     #[test]
     fn launch_forwards_extra_args_to_a_real_child_process() {
-        let out = tempfile::tempdir().unwrap().keep().join("received.txt");
-        let exe = std::env::current_exe()
-            .unwrap()
-            .to_string_lossy()
-            .to_string();
-        let item = launch_fixture(
-            &exe,
-            &[
-                "--exact",
-                "apps::tests::child_args_probe",
-                "--nocapture",
-                "{{ vars.marker }}",
-            ],
-            None,
-        );
-        let mut vars = std::collections::HashMap::new();
-        vars.insert("marker".to_string(), "from-vars".to_string());
-        let LaunchPlan::Spawn(mut cmd) = launch_plan(&resolved_item(
-            &item,
-            &strings(&["extra one", "extra-two"]),
-            &vars,
-        )) else {
-            panic!("expected a spawned command");
+        let dir = tempfile::tempdir().unwrap();
+        #[cfg(windows)]
+        let script = {
+            let script = dir.path().join("capture.ps1");
+            std::fs::write(
+                &script,
+                r#"$dest = $args[0]
+[IO.File]::WriteAllLines("$dest.tmp", [string[]](@((Get-Location).Path) + $args[1..($args.Length-1)]))
+[IO.File]::Move("$dest.tmp", $dest)"#,
+            )
+            .unwrap();
+            script
         };
-        let status = cmd.env("SHUN_ARGS_PROBE_OUT", &out).status().unwrap();
-        assert!(status.success());
-        let received = std::fs::read_to_string(&out).unwrap();
-        assert_eq!(
-            received.lines().collect::<Vec<_>>(),
-            [
-                "--exact",
-                "apps::tests::child_args_probe",
-                "--nocapture",
-                "from-vars",
-                "extra one",
-                "extra-two",
-            ]
-        );
-        let _ = std::fs::remove_dir_all(out.parent().unwrap());
+        #[cfg(unix)]
+        let script = {
+            let script = dir.path().join("capture.sh");
+            std::fs::write(
+                &script,
+                "dest=$1; shift; { pwd; printf '%s\\n' \"$@\"; } > \"$dest.tmp\"; mv \"$dest.tmp\" \"$dest\"",
+            )
+            .unwrap();
+            script
+        };
+
+        for (i, (template, expected)) in [
+            ("{{ vars.args }}", vec!["fixed", "two words", "tail"]),
+            (
+                "{{ 'args' }}{# args_list #}",
+                vec!["args", "two words", "tail"],
+            ),
+            ("{{ args_list[0] }}", vec!["two words"]),
+            ("{% if args %}present{% endif %}", vec!["present"]),
+            ("{{ vars.runtime }}", vec!["two words tail"]),
+            ("{{ file_name }}", vec!["source.txt", "two words", "tail"]),
+            ("{{ args }} {{ vars.args }}", vec!["two words tail fixed"]),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let output = dir.path().join(format!("out-{i}"));
+            #[cfg(windows)]
+            let mut entry = app_entry("capture", &script.to_string_lossy());
+            #[cfg(unix)]
+            let mut entry = app_entry("capture", "/bin/sh");
+            #[cfg(unix)]
+            entry.args.push(script.to_string_lossy().into_owned());
+            entry.args.push(output.to_string_lossy().into_owned());
+            entry.args.push(template.to_string());
+            entry.workdir = Some("{{ file_dir }}".into());
+            let config = Config {
+                vars: std::collections::HashMap::from([
+                    ("args".to_string(), "fixed".to_string()),
+                    ("runtime".to_string(), "{{ args }}".to_string()),
+                ]),
+                apps: vec![entry],
+                ..base_config()
+            };
+            std::fs::write(
+                dir.path().join("config.toml"),
+                toml::to_string(&config).unwrap(),
+            )
+            .unwrap();
+            let (config, warnings) = crate::config::load_config_from_dir(dir.path());
+            assert!(warnings.is_empty(), "{warnings:?}");
+            let mut item = launch_item_from_entry(&config.apps[0]);
+            item.source_file = Some(dir.path().join("source.txt").to_string_lossy().into_owned());
+            launch_with_extra(&item, strings(&["two words", "tail"]), &config.vars).unwrap();
+
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !output.exists() && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            let captured = std::fs::read_to_string(output).unwrap();
+            let mut lines = captured.lines();
+            assert_eq!(
+                std::fs::canonicalize(lines.next().unwrap()).unwrap(),
+                std::fs::canonicalize(dir.path()).unwrap()
+            );
+            assert_eq!(lines.collect::<Vec<_>>(), expected, "{template}");
+        }
     }
 
     // --- history_lookup_key ---

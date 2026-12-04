@@ -226,7 +226,7 @@ describe("matchKey", () => {
 describe("shouldBypassTemplate", () => {
   const memoNewItem = {
     name: "MemoNew",
-    args: ['~/memo/{{ now() | date(format="%Y%m%d") }}-{{ args }}.md'],
+    args: ['~/memo/{{ args | replace(from=" ", to="-") }}.md'],
   };
   const memoListItem = {
     name: "MemoList",
@@ -243,8 +243,8 @@ describe("shouldBypassTemplate", () => {
 
   // ケース1: history エントリ + テンプレート args → バイパスすべき (MemoNew の主要ケース)
   it("bypasses when candidate is from history and argItem has template args", () => {
-    const history = ["~/memo/20260321-hoge.md", "~/memo/20260320-rust.md"];
-    expect(shouldBypassTemplate("~/memo/20260321-hoge.md", history, memoNewItem)).toBe(true);
+    const history = ["~/memo/quick-note.md", "~/memo/rust-note.md"];
+    expect(shouldBypassTemplate("~/memo/quick-note.md", history, memoNewItem)).toBe(true);
   });
 
   // ケース2: history エントリ + テンプレート args (git checkout)
@@ -261,19 +261,19 @@ describe("shouldBypassTemplate", () => {
 
   // ケース4: history エントリだが MemoList (args が空配列) → バイパスしない
   it("does not bypass when candidate is from history but argItem args is empty", () => {
-    const history = ["~/memo/20260321-hoge.md"];
-    expect(shouldBypassTemplate("~/memo/20260321-hoge.md", history, memoListItem)).toBe(false);
+    const history = ["~/memo/quick-note.md"];
+    expect(shouldBypassTemplate("~/memo/quick-note.md", history, memoListItem)).toBe(false);
   });
 
   // ケース5: 補完候補は history にない (path 補完など) + テンプレートあり → バイパスしない
   it("does not bypass when candidate is not from history even if argItem has template", () => {
-    const history = ["~/memo/20260320-old.md"];
-    expect(shouldBypassTemplate("~/memo/20260321-new.md", history, memoNewItem)).toBe(false);
+    const history = ["~/memo/old-note.md"];
+    expect(shouldBypassTemplate("~/memo/new-note.md", history, memoNewItem)).toBe(false);
   });
 
   // ケース6: 空の history + テンプレートあり → バイパスしない
   it("does not bypass when historyArgs is empty", () => {
-    expect(shouldBypassTemplate("~/memo/20260321-hoge.md", [], memoNewItem)).toBe(false);
+    expect(shouldBypassTemplate("~/memo/quick-note.md", [], memoNewItem)).toBe(false);
   });
 
   // ケース7: argItem が undefined → バイパスしない
@@ -297,9 +297,9 @@ describe("shouldBypassTemplate", () => {
 
   // ケース10: fuzzy マッチしても history に含まれない文字列 → バイパスしない
   it("does not bypass a string that fuzzy-matches history but is not identical", () => {
-    const history = ["~/memo/20260321-hoge.md"];
-    // "hoge" は fuzzy match するが includes() には引っかからない
-    expect(shouldBypassTemplate("hoge", history, memoNewItem)).toBe(false);
+    const history = ["~/memo/quick-note.md"];
+    // "quick" は fuzzy match するが includes() には引っかからない
+    expect(shouldBypassTemplate("quick", history, memoNewItem)).toBe(false);
   });
 });
 
