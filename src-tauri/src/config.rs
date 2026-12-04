@@ -459,6 +459,7 @@ impl Default for Config {
 // toml::Value レベルの vars 展開・マージ helpers
 // ---------------------------------------------------------------------------
 
+#[cfg(test)]
 fn loader_options() -> teravars::LoadOptions {
     use teravars::MergePolicy;
     let mut options = teravars::LoadOptions::new()
@@ -468,7 +469,8 @@ fn loader_options() -> teravars::LoadOptions {
         .recover_errors(true)
         .independent_roots(true)
         .raw_vars_single_pass(true)
-        .preserve_comment_only(true);
+        .preserve_comment_only(true)
+        .defer_function("now");
     for name in crate::utils::LAUNCH_TIME_VARS {
         options = options.defer(*name);
     }
@@ -481,47 +483,93 @@ fn loader_options() -> teravars::LoadOptions {
     options
 }
 
-fn loader_engine() -> teravars::Engine {
-    use teravars::{Kwargs, State, TeraError, TeraResult, Value};
-
-    // Keep Tera 1 builtin semantics rather than translating template text.
-    // Runtime variables defer the entire mixed string, including `now()`.
-    // Standalone `now()` historically runs at load.
-    let legacy = std::sync::Arc::new(tera::Tera::default());
-    let mut engine = teravars::Engine::new();
-    for name in ["as_str", "date"] {
-        let legacy = legacy.clone();
-        engine.tera_mut().register_filter(
-            name,
-            move |value: &Value, kwargs: Kwargs, _: &State| -> TeraResult<Value> {
-                let value = serde_json::to_value(value).map_err(TeraError::message)?;
-                let args = kwargs.deserialize()?;
-                let result = legacy
-                    .get_filter(name)
-                    .and_then(|filter| filter.filter(&value, &args))
-                    .map_err(TeraError::message)?;
-                Ok(Value::from_serializable(&result))
-            },
-        );
-    }
-    engine.register_function(
-        "now",
-        move |kwargs: Kwargs, _: &State| -> TeraResult<Value> {
-            let args = kwargs.deserialize()?;
-            let result = legacy
-                .get_function("now")
-                .and_then(|function| function.call(&args))
-                .map_err(TeraError::message)?;
-            Ok(Value::from_serializable(&result))
-        },
-    );
-    engine
-}
-
 /// 配列を追記するキー（mergeではなくappend）
 const APPEND_KEYS: &[&str] = &["apps", "scan_dirs", "overrides"];
 /// サブテーブルをキー単位でマージするキー
 const TABLE_MERGE_KEYS: &[&str] = &["vars", "keybindings", "theme", "log"];
+
+// Keep native Tera 1 rendering until the loader can accept that renderer.
+// Tera 2's parser rejects valid Tera 1 dotted numeric indexing even with
+// compatibility filters/functions registered (see the comparative probe).
+fn expand_config_vars(root: &mut toml::Value) {
+    let vars: HashMap<String, String> = root
+        .get("vars")
+        .and_then(toml::Value::as_table)
+        .map(|table| {
+            table
+                .iter()
+                .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut ctx = tera::Context::new();
+    ctx.insert("vars", &vars);
+    ctx.insert("env", &std::env::vars().collect::<HashMap<_, _>>());
+    ctx.insert("os", std::env::consts::OS);
+    if let Some(table) = root.as_table_mut() {
+        for (key, value) in table {
+            if key != "vars" {
+                expand_value(value, &ctx);
+            }
+        }
+    }
+}
+
+fn expand_value(value: &mut toml::Value, ctx: &tera::Context) {
+    match value {
+        toml::Value::String(s)
+            if crate::utils::has_template_syntax(s)
+                && !crate::utils::references_launch_time_var(s) =>
+        {
+            if let Ok(rendered) = tera::Tera::one_off(s, ctx, false) {
+                *s = rendered;
+            }
+        }
+        toml::Value::Array(items) => items.iter_mut().for_each(|v| expand_value(v, ctx)),
+        toml::Value::Table(table) => table.iter_mut().for_each(|(_, v)| expand_value(v, ctx)),
+        _ => {}
+    }
+}
+
+fn merge_toml(base: &mut toml::Value, extra: toml::Value) {
+    let (toml::Value::Table(base), toml::Value::Table(extra)) = (base, extra) else {
+        return;
+    };
+    for (key, extra_value) in extra {
+        if APPEND_KEYS.contains(&key.as_str()) {
+            if let Some(toml::Value::Array(base_array)) = base.get_mut(&key) {
+                if let toml::Value::Array(extra_array) = extra_value {
+                    base_array.extend(extra_array);
+                    continue;
+                }
+            }
+        } else if TABLE_MERGE_KEYS.contains(&key.as_str()) {
+            if let Some(toml::Value::Table(base_table)) = base.get_mut(&key) {
+                if let toml::Value::Table(extra_table) = extra_value {
+                    base_table.extend(extra_table);
+                    continue;
+                }
+            }
+        }
+        base.insert(key, extra_value);
+    }
+}
+
+fn read_toml_value(path: &Path, warnings: &mut Vec<(String, String)>) -> toml::Value {
+    let error = match std::fs::read_to_string(path) {
+        Ok(content) => match toml::from_str(&content) {
+            Ok(value) => return value,
+            Err(error) => error.to_string(),
+        },
+        Err(error) => format!("Failed to read: {error}"),
+    };
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    warnings.push((name, error));
+    toml::Value::Table(Default::default())
+}
 
 pub fn config_path() -> PathBuf {
     config_dir().join("config.toml")
@@ -554,36 +602,18 @@ pub fn config_dir() -> PathBuf {
 
 /// Alphabetical extras, including entries whose contents cannot be read.
 pub(crate) fn extra_config_files_in(dir: &Path) -> Vec<PathBuf> {
-    use teravars::{
-        DiscoveryErrors, DiscoveryFileType, DiscoveryMatch, DiscoveryOptions, DiscoveryOrder,
-    };
-    let mut files = teravars::discover_config_files_with(
-        dir,
-        &DiscoveryOptions {
-            matching: DiscoveryMatch::ExtrasOnly,
-            order: DiscoveryOrder::Alphabetical,
-            allow_empty_extra: true,
-            file_type: DiscoveryFileType::AnyEntry,
-            errors: DiscoveryErrors::Ignore,
-        },
-    )
-    .unwrap_or_default();
-
-    // The discovery API skips non-Unicode names; historically shun matched
-    // those using lossy conversion. Add only the entries the API cannot see.
-    let before = files.len();
-    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-        let name = entry.file_name();
-        if name.to_str().is_none() {
-            let name = name.to_string_lossy();
-            if name.starts_with("config.") && name.ends_with(".toml") {
-                files.push(entry.path());
-            }
-        }
-    }
-    if files.len() != before {
-        files.sort();
-    }
+    let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            let name = path.file_name()?.to_string_lossy();
+            (name.starts_with("config.") && name.ends_with(".toml") && name != "config.toml")
+                .then_some(path)
+        })
+        .collect();
+    files.sort();
     files
 }
 
@@ -592,56 +622,38 @@ pub fn extra_config_files() -> Vec<PathBuf> {
     extra_config_files_in(&config_dir())
 }
 
+#[cfg(test)]
 fn teravars_report(dir: &Path) -> teravars::LoadReport {
-    // Explicit base/local handling preserves behavior if directory enumeration
-    // fails or if the local override is a dangling symlink.
-    let base = dir.join("config.toml");
-    let local = dir.join("config.local.toml");
-    let paths = std::iter::once(base)
-        .chain(
-            extra_config_files_in(dir)
-                .into_iter()
-                .filter(|p| p != &local),
-        )
-        .chain(local.exists().then_some(local.clone()));
+    let paths = teravars::discover_config_files_with(
+        dir,
+        &teravars::DiscoveryOptions {
+            allow_empty_extra: true,
+            file_type: teravars::DiscoveryFileType::AnyEntry,
+            errors: teravars::DiscoveryErrors::Ignore,
+            ..Default::default()
+        },
+    )
+    .unwrap();
     let mut ctx = teravars::Context::new();
     ctx.insert("os", std::env::consts::OS);
     ctx.insert("env", &std::env::vars().collect::<HashMap<_, _>>());
-    teravars::load_merged_report(paths, &mut loader_engine(), &ctx, &loader_options())
+    teravars::load_merged_report(paths, &mut teravars::Engine::new(), &ctx, &loader_options())
 }
 
-fn diagnostic_warning(diagnostic: teravars::LoadDiagnostic) -> (String, String) {
-    use teravars::DiagnosticKind;
-    let source = diagnostic.location.source;
-    let name = source
-        .as_path()
-        .and_then(Path::file_name)
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| source.to_string());
-    let mut message = match diagnostic.kind {
-        DiagnosticKind::SourceToml(e) | DiagnosticKind::RenderedToml(e) => e.to_string(),
-        DiagnosticKind::InvalidInclude(e) | DiagnosticKind::Other(e) => e.to_string(),
-    };
-    for parent in diagnostic.included_from.iter().rev() {
-        message.push_str(&format!("\nIncluded from {}", parent.source));
+fn merged_config(dir: &Path) -> (toml::Value, Vec<(String, String)>) {
+    let mut warnings = Vec::new();
+    let mut merged = read_toml_value(&dir.join("config.toml"), &mut warnings);
+    let local = dir.join("config.local.toml");
+    for extra in extra_config_files_in(dir) {
+        if extra != local {
+            merge_toml(&mut merged, read_toml_value(&extra, &mut warnings));
+        }
     }
-    (name, message)
-}
-
-fn merged_config(report: teravars::LoadReport) -> (Option<toml::Value>, Vec<(String, String)>) {
-    let mut warnings: Vec<_> = report
-        .diagnostics
-        .into_iter()
-        .map(diagnostic_warning)
-        .collect();
-    if let Some(error) = report.error {
-        warnings.push(("config.toml".to_string(), error.to_string()));
-        return (None, warnings);
+    if local.exists() {
+        merge_toml(&mut merged, read_toml_value(&local, &mut warnings));
     }
-    (
-        Some(toml::Value::Table(report.rendered.merged.config)),
-        warnings,
-    )
+    expand_config_vars(&mut merged);
+    (merged, warnings)
 }
 
 /// Load valid TOML before rendering string values; document-level blocks
@@ -657,10 +669,7 @@ pub(crate) fn load_config_from_dir(dir: &Path) -> (Config, Vec<(String, String)>
         return (Config::default(), Vec::new());
     }
 
-    let (merged, mut warnings) = merged_config(teravars_report(dir));
-    let Some(merged) = merged else {
-        return (Config::default(), warnings);
-    };
+    let (merged, mut warnings) = merged_config(dir);
 
     // ③ 展開済み toml::Value を Config にパース
     let config = toml::to_string(&merged)
@@ -845,7 +854,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn fatal_load_report_rejects_merged_config_and_surfaces_error() {
+    fn teravars_fatal_load_report_surfaces_error() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
         std::fs::write(&path, "invalid = [").unwrap();
@@ -855,10 +864,8 @@ mod tests {
             &teravars::Context::new(),
             &loader_options().recover_errors(false),
         );
-        let message = report.error.as_ref().unwrap().to_string();
-        let (merged, warnings) = merged_config(report);
-        assert!(merged.is_none());
-        assert!(warnings.contains(&("config.toml".to_string(), message)));
+        assert!(report.error.is_some());
+        assert!(report.diagnostics.iter().any(|d| !d.recovered));
     }
 
     #[test]
@@ -894,10 +901,6 @@ mod tests {
             ["leaf", "parent", "base"]
         );
         assert_eq!(cfg.apps[0].path, "/local/leaf");
-        let (cfg, warnings) = load_config_from_dir(root);
-        assert!(warnings.is_empty(), "{warnings:?}");
-        assert_eq!(cfg.apps[0].path, "/local/leaf");
-        assert_eq!(cfg.window_width, 700);
     }
 
     #[test]
@@ -937,13 +940,6 @@ mod tests {
         assert_eq!(cfg.max_items, 3);
         assert_eq!(cfg.apps.len(), 1);
         assert_eq!(cfg.apps[0].name, "good");
-        let (cfg, warnings) = load_config_from_dir(root);
-        assert_eq!(cfg.window_width, 900);
-        assert_eq!(cfg.max_items, 3);
-        assert_eq!(cfg.apps.len(), 1);
-        assert_eq!(warnings.len(), 1);
-        assert_eq!(warnings[0].0, "broken.toml");
-        assert!(warnings[0].1.contains("config.a.toml"));
     }
 
     #[test]
@@ -971,11 +967,6 @@ mod tests {
             report.diagnostics[1].kind,
             teravars::DiagnosticKind::InvalidInclude(_)
         ));
-        let (cfg, warnings) = load_config_from_dir(root);
-        assert_eq!(cfg.window_width, 700);
-        assert_eq!(warnings.len(), 2);
-        assert!(warnings[0].1.contains("cycle.toml"));
-        assert_eq!(warnings[1].0, "config.b.toml");
     }
 
     #[test]
@@ -1024,6 +1015,31 @@ hotkey = '{{ now(utc=true) | date(format="%Y%m%d") }}'
         let date = cfg.apps[1].hotkey.as_deref().unwrap();
         assert_eq!(date.len(), 8);
         assert!(date.bytes().all(|b| b.is_ascii_digit()));
+    }
+
+    #[test]
+    fn tera1_dotted_array_index_renders_in_application_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let template = r#"{% set items = ["first", "second"] %}{{ items.0 }}"#;
+        std::fs::write(
+            dir.path().join("config.toml"),
+            format!("[[apps]]\nname = '{template}'\npath = 'tool'\n"),
+        )
+        .unwrap();
+        assert_eq!(
+            tera::Tera::one_off(template, &tera::Context::new(), false).unwrap(),
+            "first"
+        );
+        let (cfg, warnings) = load_config_from_dir(dir.path());
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(cfg.apps[0].name, "first");
+        let report = teravars_report(dir.path());
+        assert!(report.error.is_none() && report.diagnostics.is_empty());
+        assert_eq!(
+            report.rendered.merged.config["apps"][0]["name"].as_str(),
+            Some(template),
+            "teravars 0.9.0 cannot render Tera 1 dotted numeric indices"
+        );
     }
 
     #[cfg(unix)]
@@ -1774,9 +1790,8 @@ path = "extra"
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("config.toml"), base_content).unwrap();
         std::fs::write(dir.path().join("config.local.toml"), extra_content).unwrap();
-        let (base, warnings) = merged_config(teravars_report(dir.path()));
+        let (base, warnings) = merged_config(dir.path());
         assert!(warnings.is_empty(), "{warnings:?}");
-        let base = base.unwrap();
 
         // APPEND_KEYS are appended
         let apps = base["apps"].as_array().unwrap();
@@ -1814,9 +1829,8 @@ path = "extra"
         // Malformed table-on-table under an APPEND_KEYS entry still replaces rather than deep-merging
         std::fs::write(dir.path().join("config.toml"), "[apps]\na = 1\n").unwrap();
         std::fs::write(dir.path().join("config.local.toml"), "[apps]\nb = 2\n").unwrap();
-        let (malformed_base, warnings) = merged_config(teravars_report(dir.path()));
+        let (malformed_base, warnings) = merged_config(dir.path());
         assert!(warnings.is_empty(), "{warnings:?}");
-        let malformed_base = malformed_base.unwrap();
         assert!(malformed_base["apps"].get("a").is_none());
         assert_eq!(malformed_base["apps"]["b"].as_integer(), Some(2));
     }

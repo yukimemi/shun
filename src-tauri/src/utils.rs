@@ -99,6 +99,25 @@ pub(crate) const LAUNCH_TIME_VARS: &[&str] = &[
     "file_dir",
 ];
 
+pub(crate) fn references_launch_time_var(s: &str) -> bool {
+    LAUNCH_TIME_VARS
+        .iter()
+        .any(|name| contains_bare_ident(s, name))
+}
+
+fn contains_bare_ident(s: &str, ident: &str) -> bool {
+    let is_ident_char = |c: char| c.is_alphanumeric() || c == '_';
+    s.match_indices(ident).any(|(start, _)| {
+        let end = start + ident.len();
+        let before_ok = s[..start]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !is_ident_char(c) && c != '.');
+        let after_ok = s[end..].chars().next().is_none_or(|c| !is_ident_char(c));
+        before_ok && after_ok
+    })
+}
+
 fn expand_tilde(path: &str) -> String {
     if path.starts_with("~/") || path.starts_with("~\\") || path == "~" {
         let home = dirs_next::home_dir().unwrap_or_else(|| PathBuf::from("."));

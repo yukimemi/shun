@@ -543,9 +543,9 @@ Merge rules:
 
 Config files must be valid TOML before templates are evaluated. Load-time rendering uses the final merged `[vars]`, `env`, and `os` to expand decoded string values; `[vars]` itself stays raw. Launch-time templates continue to use Tera 1, including `args_list.0`, `file_*`, and `now()`.
 
-Document-level template blocks (for example, `{% if %}` around a table) and templated TOML keys are not supported in merge-before-render mode. As before, invalid TOML is skipped with a warning, and quoted keys are kept literally rather than rendered.
+Document-level template blocks (for example, `{% if %}` around a table) and templated TOML keys are not supported. Invalid TOML is skipped with a warning, and quoted keys are kept literally rather than rendered.
 
-Use a top-level `include = ["relative/path.toml"]` to load additional configuration before the declaring file. Relative paths are resolved from the declaring file's directory. Includes may be nested; the same merge rules apply, and string values use the final merged variables. A failed include (including a cycle) discards its entire root config file's contribution and reports a warning; other root files still load. Include paths must be resolvable at load time, not launch time.
+The teravars migration remains blocked: its 0.9.0 merge-before-render loader uses Tera 2, which does not accept Tera 1 dotted numeric array indices such as `items.0` in load-time templates. Both load-time and launch-time rendering therefore continue to use Tera 1. Teravars-style `include` directives are not supported; use `config.*.toml` override files instead.
 
 </details>
 
