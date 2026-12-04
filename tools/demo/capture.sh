@@ -132,10 +132,10 @@ verify_screen() {
                 fi
                 ;;
             scene-13)
-                # Nord's light-on-dark text confuses sparse full-frame OCR:
-                # mixed background luminance makes automatic polarity detection
-                # unreliable (only a stray glyph was recognized). Normalize each
-                # crop so OCR can handle polarity independently for each line.
+                # Run 47004781190 showed all three strings in scene-13.png,
+                # but full-frame OCR missed them on every attempt. The crops
+                # cover the visible query and result rows in that 720x420 frame.
+                # Normalize each line independently before OCR.
                 local query editor export_row
                 local normalization='format=gray,format=rgb24,normalize'
                 query=$(read_region "$screenshot" '180:36:30:69' eng 7 "$normalization")
