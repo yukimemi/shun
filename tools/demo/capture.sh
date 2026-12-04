@@ -131,6 +131,20 @@ verify_screen() {
                     matched=true
                 fi
                 ;;
+            scene-13)
+                # Nord's low-contrast window confuses full-frame sparse OCR.
+                # Read the query and both result rows independently.
+                local query editor export_row
+                local normalization='format=gray,format=rgb24,normalize'
+                query=$(read_region "$screenshot" '180:36:30:69' eng 7 "$normalization")
+                editor=$(read_region "$screenshot" '180:32:30:120' eng 7 "$normalization")
+                export_row=$(read_region "$screenshot" '180:32:30:196' eng 7 "$normalization")
+                text="query(180:36:30:69)=$query editor(180:32:30:120)=$editor export(180:32:30:196)=$export_row"
+                matched=false
+                if [[ "$query" == *"$1"* && "$editor" == *"$2"* && "$export_row" == *"$3"* ]]; then
+                    matched=true
+                fi
+                ;;
             *)
                 ffmpeg -hide_banner -loglevel error -y -filter_threads 1 -i "$screenshot" -vf 'scale=1440:840:flags=lanczos' "$root/check.png"
                 text=$(ocr "$root/check.png" eng+jpn 11)
