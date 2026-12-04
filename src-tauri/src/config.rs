@@ -1934,6 +1934,7 @@ args = ["--query={{ vars.runtime }}"]
             completion_command: None,
             completion_search_mode: None,
             history_key: None,
+            history_input: None,
             source_file: None,
         };
         let extra = vec!["rust lang".to_string()];
@@ -2097,6 +2098,7 @@ workdir = "{{ file_dir }}"
                 completion_command: None,
                 completion_search_mode: None,
                 history_key: None,
+                history_input: None,
                 source_file,
             }
         };

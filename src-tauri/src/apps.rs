@@ -51,6 +51,9 @@ pub struct LaunchItem {
     /// history での sort キー。`path\targs` 形式。None なら path を使う。
     #[serde(default)]
     pub history_key: Option<String>,
+    /// Original template input, separate from the already-rendered process arguments.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_input: Option<Vec<String>>,
     /// override で path が差し替えられた場合の元ファイルパス。
     /// テンプレート内で {{ file_path }} 等として参照できる。
     #[serde(default)]
@@ -178,8 +181,22 @@ pub fn resolve_launch(
     extra_args: &[String],
     vars: &std::collections::HashMap<String, String>,
 ) -> ResolvedLaunch {
-    let ctx = build_template_context(extra_args, vars, item.source_file.as_deref());
     let mut engine = Engine::new();
+    if let Some(input) = item
+        .history_input
+        .as_deref()
+        .filter(|_| matches!(item.source, ItemSource::History) && extra_args.is_empty())
+    {
+        let path_ctx = build_template_context(input, vars, item.source_file.as_deref());
+        let (path, path_consumes_args) = render_field(&mut engine, &item.path, &path_ctx);
+        return ResolvedLaunch {
+            path,
+            args: item.args.clone(),
+            workdir: item.workdir.clone(),
+            path_consumes_args,
+        };
+    }
+    let ctx = build_template_context(extra_args, vars, item.source_file.as_deref());
     let (path, path_consumes_args) =
         if extra_args.is_empty() && crate::utils::has_template_syntax(&item.path) {
             let item_ctx = build_template_context(&item.args, vars, item.source_file.as_deref());
@@ -670,10 +687,7 @@ fn history_items_from(config: &Config, history: &crate::history::History) -> Vec
                 let history_key = format!("{}\t{}", entry.key, args_display);
                 Some(LaunchItem {
                     name: format!("{} › {}", app_name, args_display),
-                    path: entry
-                        .launch
-                        .as_ref()
-                        .map_or(launch_path, |l| l.path.clone()),
+                    path: launch_path,
                     args: entry
                         .launch
                         .as_ref()
@@ -685,6 +699,7 @@ fn history_items_from(config: &Config, history: &crate::history::History) -> Vec
                     completion_command: None,
                     completion_search_mode: None,
                     history_key: Some(history_key),
+                    history_input: entry.launch.as_ref().map(|_| args_vec.clone()),
                     source_file: None,
                 })
             } else if is_url(&entry.key) && !crate::utils::has_template_syntax(&entry.key) {
@@ -700,6 +715,7 @@ fn history_items_from(config: &Config, history: &crate::history::History) -> Vec
                     completion_command: None,
                     completion_search_mode: None,
                     history_key: None,
+                    history_input: None,
                     source_file: None,
                 })
             } else if is_path(&entry.key) {
@@ -714,6 +730,7 @@ fn history_items_from(config: &Config, history: &crate::history::History) -> Vec
                     completion_command: None,
                     completion_search_mode: None,
                     history_key: None,
+                    history_input: None,
                     source_file: None,
                 })
             } else {
@@ -735,6 +752,7 @@ pub(crate) fn launch_item_from_entry(app: &AppEntry) -> LaunchItem {
         completion_command: app.completion_command.clone(),
         completion_search_mode: app.completion_search_mode.clone(),
         history_key: None,
+        history_input: None,
         source_file: None,
     }
 }
@@ -796,6 +814,7 @@ fn collect_files(
                 completion_command: None,
                 completion_search_mode: None,
                 history_key: None,
+                history_input: None,
                 source_file: None,
             });
         }
@@ -849,6 +868,7 @@ fn collect_lnk_files(dir: &Path, items: &mut Vec<LaunchItem>) {
                 completion_command: None,
                 completion_search_mode: None,
                 history_key: None,
+                history_input: None,
                 source_file: None,
             });
         }
@@ -903,6 +923,7 @@ fn collect_app_bundles(dir: &Path, items: &mut Vec<LaunchItem>) {
                     completion_command: None,
                     completion_search_mode: None,
                     history_key: None,
+                    history_input: None,
                     source_file: None,
                 });
             }
@@ -982,6 +1003,7 @@ fn parse_desktop_file(path: &Path) -> Option<LaunchItem> {
         completion_command: None,
         completion_search_mode: None,
         history_key: None,
+        history_input: None,
         source_file: None,
     })
 }
@@ -1545,6 +1567,7 @@ mod tests {
             completion_command: None,
             completion_search_mode: None,
             history_key: None,
+            history_input: None,
             source_file: None,
         }
     }
@@ -1663,20 +1686,19 @@ mod tests {
             let mut app = app_entry("test", &path);
             app.args = strings(&["--flag", "{{ args }}"]);
             let item = launch_item_from_entry(&app);
-            let config = Config {
+            let mut config = Config {
                 apps: vec![app],
                 ..Default::default()
             };
-            let extra = strings(&["query"]);
+            let extra = strings(&["{{os}}"]);
             let (prepared, path_consumes_args) = resolved_item(&item, &extra, &config.vars);
             assert!(path_consumes_args);
-            assert_eq!(prepared.args, ["--flag", "query"]);
+            assert_eq!(prepared.args, ["--flag", "{{os}}"]);
             let history = crate::history::History {
                 entries: vec![crate::history::HistoryEntry {
                     key: item.name.clone(),
                     args: Some(extra),
                     launch: Some(crate::history::HistoryLaunch {
-                        path: prepared.path.clone(),
                         args: prepared.args.clone(),
                         workdir: prepared.workdir.clone(),
                     }),
@@ -1690,6 +1712,14 @@ mod tests {
             let (replayed, _) = resolved_item(&items[0], &[], &config.vars);
             assert_eq!(replayed.path, prepared.path);
             assert_eq!(replayed.args, prepared.args);
+            if path.starts_with("https:") {
+                assert_eq!(replayed.path, "https://example.com/{{os}}");
+                config.apps[0].path = "https://example.org/{{ args_list[0] }}".into();
+                let items = history_items_from(&config, &history);
+                let (replayed, _) = resolved_item(&items[0], &[], &config.vars);
+                assert_eq!(replayed.path, "https://example.org/{{os}}");
+                assert_eq!(replayed.args, prepared.args);
+            }
         }
     }
 
@@ -1810,6 +1840,7 @@ mod tests {
             completion_command: None,
             completion_search_mode: None,
             history_key: history_key.map(String::from),
+            history_input: None,
             source_file: None,
         }
     }

@@ -36,10 +36,9 @@ pub struct HistoryEntry {
     pub last_used: u64,
 }
 
-/// Resolved launch fields when the history arguments are template input, not process arguments.
+/// Resolved process arguments and working directory when history stores template input.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HistoryLaunch {
-    pub path: String,
     pub args: Vec<String>,
     pub workdir: Option<String>,
 }

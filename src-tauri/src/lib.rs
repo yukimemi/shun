@@ -334,7 +334,6 @@ fn launch_item(
         // Config アイテムは name をキーに記録する（同じ exe を使う別エントリと区別するため）
         let record_key = item.history_lookup_key();
         let launch = path_consumes_args.then(|| history::HistoryLaunch {
-            path: prepared.path.clone(),
             args: prepared.args.clone(),
             workdir: prepared.workdir.clone(),
         });
