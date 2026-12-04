@@ -325,11 +325,7 @@ fn launch_item(
         // base も同時に record すると同じ秒になり recent_first の tiebreaker で base が勝ってしまうため
         // item.args にテンプレートが含まれる場合は展開した結果を記録する
         let history_args: Vec<String> = if item.args.iter().any(|a| utils::has_template_syntax(a)) {
-            let ctx = apps::build_template_context(&extra, &vars, item.source_file.as_deref());
-            item.args
-                .iter()
-                .map(|a| apps::render_template(a, &ctx))
-                .collect()
+            apps::resolve_launch(&item, &extra, &vars).args
         } else {
             item.args.iter().chain(extra.iter()).cloned().collect()
         };
@@ -353,12 +349,7 @@ fn launch_item(
     } else {
         item.args.clone()
     };
-    let path = if utils::has_template_syntax(&item.path) {
-        let ctx = apps::build_template_context(&template_args, &vars, item.source_file.as_deref());
-        apps::render_template(&item.path, &ctx)
-    } else {
-        item.path.clone()
-    };
+    let path = apps::resolve_launch(&item, &template_args, &vars).path;
 
     if apps::is_url(&path) {
         // The Rust opener API uses OS handlers directly; URL scopes only apply to IPC calls.

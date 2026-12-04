@@ -19,8 +19,8 @@ src/                     # SvelteKit frontend
 src-tauri/
   src/
     lib.rs               # Tauri app entrypoint, all #[tauri::command]s, plugin setup
-    config.rs            # Config struct, TOML parsing, defaults
-    apps.rs              # App discovery, LaunchItem, launch_with_extra
+    config.rs            # Config struct, defaults, teravars-based loader (discovery/merge/render)
+    apps.rs              # App discovery, LaunchItem, resolve_launch, launch_plan, launch_with_extra
     child_process.rs     # Child-only AppImage environment sanitization
     opener.rs            # Linux OS-association opener with sanitized child environment
     app_window.rs        # OS window activate/toggle for per-app hotkeys (activate_or_launch)
@@ -161,6 +161,17 @@ Add per-repo extras (e.g. `cargo fetch`, `npm install`) by extending
 - `Arc<Mutex<Option<ItemCache>>>` shared across commands via `tauri::State`
 - `refresh_cache_bg()` spawns a background thread to rebuild cache
 - Cache is refreshed: on startup, on hide, after each launch
+
+### Templates and config loading (Tera 2 via teravars)
+- Config discovery, merge, rendering and diagnostics are owned by `teravars` (`MergeBeforeRender`;
+  see `config.rs::load_options`). Only the native default `config.toml` creation, the dangling
+  `config.local.toml` skip and the UI listing (`extra_config_files_in`, alphabetical) are shun code.
+- `args`, `args_list` and `file_*` are deferred at load and finished at launch by
+  `apps::resolve_launch`, which uses Tera's `get_template_variables` (not text scanning) to decide
+  whether `path`/`args` consumed the extra args. `launch_with_extra` and the history/URL paths in
+  `lib.rs::launch_item` all go through it; `apps::launch_plan` exposes the final `Command`.
+- Templates are native Tera 2: no `urlencode`, `now()`, `date`, `get_env` or `args_list.0`; use
+  bracket indexing and documented built-ins only. Do not add Tera 1 compatibility adapters.
 
 ### Item sources
 - `ItemSource::Apps` — `[[apps]]` entries in config.toml

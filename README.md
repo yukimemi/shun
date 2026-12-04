@@ -271,7 +271,7 @@ hotkey_mode = "toggle"    # "launch" (default) | "activate" | "toggle"
 # Search Google (Tab → type query → Enter)
 [[apps]]
 name = "Google"
-path = "https://www.google.com/search?q={{ args | urlencode }}"
+path = "https://www.google.com/search?q={{ args | replace(from=' ', to='%20') }}"
 
 # docker exec with container name completion
 [[apps]]
@@ -541,16 +541,18 @@ Merge rules:
 | `search_mode`, `sort_order`, `hide_on_blur`, `auto_start`, `font_size`, `opacity`, `monitor`, etc. | Local value **overrides** (only when explicitly set) |
 | `[keybindings]`, `[theme]`, `[log]`, `[vars]` | **Per-field override** — only specified keys are overridden |
 
-Config files must be valid TOML before templates are evaluated. Load-time rendering uses the final merged `[vars]`, `env`, and `os` to expand decoded string values; `[vars]` itself stays raw. Launch-time templates continue to use Tera 1, including `args_list.0`, `file_*`, and `now()`.
+Config files must be valid TOML before templates are evaluated. Loading is delegated to [teravars](https://github.com/yukimemi/teravars) 0.9 with native Tera 2 syntax: files are merged first (`config.toml`, then `config.*.toml` alphabetically, then `config.local.toml`), then the decoded string values are rendered once with the final merged `[vars]`, `env`, and `os`; `[vars]` itself stays raw. `args`, `args_list`, and `file_*` are left for launch time.
 
-Document-level template blocks (for example, `{% if %}` around a table) and templated TOML keys are not supported. The proposed teravars 0.8.0 merge-before-render loader has the same limitation; rendering whole documents before merging would change existing template behavior. That migration is blocked on compatibility, so teravars-style `include` directives are not supported yet. Use `config.*.toml` override files instead.
+A file may pull in other TOML files with a top-level `include = ["nested/part.toml"]` (paths are relative to the including file; nested includes are supported, included files merge before the including file, and cycles or runtime-dependent include paths are reported). `include` and a `[teravars]` table are reserved directives and are not part of the configuration. A file that fails to parse (or one of its includes) is skipped as a whole, reported as a warning naming the failing file and where it was included from, and the remaining files still load.
+
+Document-level template blocks (for example, `{% if %}` around a table) and templated TOML keys are not supported; use `{% if %}` inside string values or `config.*.toml` override files instead.
 
 </details>
 
 <details>
 <summary>Template placeholders in <code>path</code> and <code>args</code></summary>
 
-You can use [Tera](https://keats.github.io/tera/) template syntax in `path`, `args`, and most other string fields. `{{ vars.* }}`, `{{ env.* }}`, and `{{ os }}` are resolved once when the config loads (so they work in `hotkey`, `name`, `workdir`, enum fields, etc. too); `{{ args }}` / `{{ args_list }}` / `{{ file_* }}` are only resolved at launch time for `path`, `args`, and `workdir` (when args are provided via Args mode (`Tab`) or an override matches) — any string referencing them, including inside `{% if %}`, is left untouched by the load-time pass. Plain `{% if %}...{% endif %}` control blocks with no `{{ }}` inside are expanded the same way as `{{ }}` placeholders.
+You can use native [Tera 2](https://tera.netlify.app/docs/) template syntax in `path`, `args`, and most other string fields. `{{ vars.* }}`, `{{ env.* }}`, and `{{ os }}` are resolved once when the config loads (so they work in `hotkey`, `name`, `workdir`, enum fields, etc. too); `{{ args }}` / `{{ args_list }}` / `{{ file_* }}` are only resolved at launch time for `path`, `args`, and `workdir` (when args are provided via Args mode (`Tab`) or an override matches) — any string referencing them, including inside `{% if %}`, is left untouched by the load-time pass. `{% if %}...{% endif %}` control blocks that only use load-time variables (such as `os`) are expanded the same way as `{{ }}` placeholders.
 
 **Context variables:**
 
@@ -572,32 +574,48 @@ You can use [Tera](https://keats.github.io/tera/) template syntax in `path`, `ar
 | `{{ file_ext }}` | Extension only (e.g. `xlsx`) |
 | `{{ file_dir }}` | Parent directory path |
 
-**Useful Tera expressions:**
+**Useful Tera 2 expressions** (only Tera 2's documented built-ins are available; shun adds none):
 
 | Expression | Result |
 |---|---|
-| `{{ args \| urlencode }}` | URL-encoded (spaces → `%20`) |
-| `{{ now() \| date(format="%Y%m%d") }}` | Today's date e.g. `20260321` |
-| `{{ now() \| date(format="%Y-%m-%d") }}` | Today's date e.g. `2026-03-21` |
-| `{{ get_env(name="VAR", default="fallback") }}` | Env var with default |
+| `{{ args \| replace(from=" ", to="%20") }}` | Spaces → `%20` (there is no `urlencode` filter in Tera 2; other reserved characters are not escaped) |
+| `{{ args_list[0] }}` | First extra argument (bracket indexing; `args_list.0` is no longer accepted) |
+| `{{ args_list[1] \| default(value="HEAD") }}` | Second extra argument, or a fallback when it was not given |
+| `{{ env.VAR \| default(value="fallback") }}` | Environment variable with a fallback |
+| `{{ vars.name \| upper }}`, `{{ args \| trim }}`, `{{ args_list \| join(sep=",") }}` | Built-in filters |
+| `{% if args %}--flag{% endif %}`, `{% if os == "windows" %}…{% endif %}` | Control blocks |
+
+**Breaking template syntax changes in v6.0.0.** Templates are now rendered by native Tera 2 (through [teravars](https://github.com/yukimemi/teravars)); Tera 1 syntax is not translated. Rewrite configs as follows:
+
+| Tera 1 (v5) | v6 |
+|---|---|
+| `{{ args_list.0 }}` | `{{ args_list[0] }}` |
+| `{{ args \| urlencode }}` | `{{ args \| replace(from=" ", to="%20") }}` (spaces only) |
+| `{{ now() \| date(format="%Y%m%d") }}` | No replacement: Tera 2 has no `now()` or `date`. Remove it, or compute the stamp in the launched program/script |
+| `{{ get_env(name="VAR", default="x") }}` | `{{ env.VAR \| default(value="x") }}` |
+| `{{ value \| as_str }}` | `{{ value \| str }}` |
+
+Other Tera 2 behavior to know: an undefined variable or an out-of-range index is an error unless you add `| default(...)`, and a string whose template cannot be parsed or rendered is kept verbatim (for example Go-style `docker ps --format '{{.Names}}'` in `completion_command`). Anything Tera 2 documents, including filters, tests, `{% set %}`, `{% for %}`, and bracket indexing, works in `path`, `args`, `workdir`, and every other string field.
+
+At launch, extra arguments are consumed by the template when `path` or any `args` entry references `args` or `args_list` (in `{{ }}` or in `{% if %}`/`{% for %}`, also indirectly through a `[vars]` entry that expands to such a reference). Otherwise they are appended to `args` as separate arguments. A `workdir` template never consumes them. Words like `"args"` in plain text, string literals, or `vars.args` are not references.
 
 **Example — Web search:**
 
 ```toml
 [[apps]]
 name = "Google"
-path = "https://www.google.com/search?q={{ args | urlencode }}"
+path = "https://www.google.com/search?q={{ args | replace(from=' ', to='%20') }}"
 ```
 Open shun → `goo` → `Tab` → `rust borrow checker` → `Enter` → opens the search. Query is saved to history.
 
-**Example — Date-stamped memos:**
+**Example — Memo files:**
 
 ```toml
-# MemoNew: Tab → type title → Enter → opens "20260321-title.md"
+# MemoNew: Tab → type title → Enter → opens "title.md"
 [[apps]]
 name       = "MemoNew"
 path       = "nvim"
-args       = ['~/memo/{{ now() | date(format="%Y%m%d") }}-{{ args }}.md']
+args       = ['~/memo/{{ args }}.md']
 completion = "none"
 
 # MemoList: Tab → pick existing memo with migemo path completion → Enter
@@ -670,7 +688,7 @@ hotkey_mode = "activate"
 [[apps]]
 name               = "git diff"
 path               = "git"
-args               = ["diff", "{{ args_list.0 }}", "{{ args_list.1 | default(value='HEAD') }}"]
+args               = ["diff", "{{ args_list[0] }}", "{{ args_list[1] | default(value='HEAD') }}"]
 completion         = "command"
 completion_command = "git branch --format='%(refname:short)'"
 
