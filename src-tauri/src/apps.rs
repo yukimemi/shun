@@ -51,13 +51,20 @@ pub struct LaunchItem {
     /// history での sort キー。`path\targs` 形式。None なら path を使う。
     #[serde(default)]
     pub history_key: Option<String>,
-    /// Original template input, separate from the already-rendered process arguments.
+    /// History template input and which saved fields were replaced by current overrides.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub history_input: Option<Vec<String>>,
+    pub history_input: Option<HistoryInput>,
     /// override で path が差し替えられた場合の元ファイルパス。
     /// テンプレート内で {{ file_path }} 等として参照できる。
     #[serde(default)]
     pub source_file: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HistoryInput {
+    args: Vec<String>,
+    render_args: bool,
+    render_workdir: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -184,15 +191,28 @@ pub fn resolve_launch(
     let mut engine = Engine::new();
     if let Some(input) = item
         .history_input
-        .as_deref()
+        .as_ref()
         .filter(|_| matches!(item.source, ItemSource::History) && extra_args.is_empty())
     {
-        let path_ctx = build_template_context(input, vars, item.source_file.as_deref());
+        let path_ctx = build_template_context(&input.args, vars, item.source_file.as_deref());
         let (path, path_consumes_args) = render_field(&mut engine, &item.path, &path_ctx);
         return ResolvedLaunch {
             path,
-            args: item.args.clone(),
-            workdir: item.workdir.clone(),
+            args: if input.render_args {
+                item.args
+                    .iter()
+                    .map(|a| render_field(&mut engine, a, &path_ctx).0)
+                    .collect()
+            } else {
+                item.args.clone()
+            },
+            workdir: if input.render_workdir {
+                item.workdir
+                    .as_deref()
+                    .map(|w| render_field(&mut engine, w, &path_ctx).0)
+            } else {
+                item.workdir.clone()
+            },
             path_consumes_args,
         };
     }
@@ -581,9 +601,15 @@ pub fn apply_overrides(item: &mut LaunchItem, overrides: &[AppOverride]) {
     }
     if let Some(ref v) = ov.args {
         item.args = v.clone();
+        if let Some(input) = &mut item.history_input {
+            input.render_args = true;
+        }
     }
     if ov.workdir.is_some() {
         item.workdir = ov.workdir.clone();
+        if let Some(input) = &mut item.history_input {
+            input.render_workdir = true;
+        }
     }
 }
 
@@ -699,7 +725,11 @@ fn history_items_from(config: &Config, history: &crate::history::History) -> Vec
                     completion_command: None,
                     completion_search_mode: None,
                     history_key: Some(history_key),
-                    history_input: entry.launch.as_ref().map(|_| args_vec.clone()),
+                    history_input: entry.launch.as_ref().map(|_| HistoryInput {
+                        args: args_vec.clone(),
+                        render_args: false,
+                        render_workdir: false,
+                    }),
                     source_file: None,
                 })
             } else if is_url(&entry.key) && !crate::utils::has_template_syntax(&entry.key) {
@@ -1685,6 +1715,7 @@ mod tests {
         ] {
             let mut app = app_entry("test", &path);
             app.args = strings(&["--flag", "{{ args }}"]);
+            app.workdir = Some("{{ args }}".into());
             let item = launch_item_from_entry(&app);
             let mut config = Config {
                 apps: vec![app],
@@ -1712,6 +1743,7 @@ mod tests {
             let (replayed, _) = resolved_item(&items[0], &[], &config.vars);
             assert_eq!(replayed.path, prepared.path);
             assert_eq!(replayed.args, prepared.args);
+            assert_eq!(replayed.workdir, prepared.workdir);
             if path.starts_with("https:") {
                 assert_eq!(replayed.path, "https://example.com/{{os}}");
                 config.apps[0].path = "https://example.org/{{ args_list[0] }}".into();
@@ -1719,6 +1751,35 @@ mod tests {
                 let (replayed, _) = resolved_item(&items[0], &[], &config.vars);
                 assert_eq!(replayed.path, "https://example.org/{{os}}");
                 assert_eq!(replayed.args, prepared.args);
+            } else {
+                for (override_args, override_workdir) in
+                    [(true, true), (true, false), (false, true)]
+                {
+                    let mut item = items[0].clone();
+                    let ov = make_override(
+                        "",
+                        Some("exe"),
+                        None,
+                        override_args.then(|| vec!["{{ file_ext }}", "{{ args }}"]),
+                        override_workdir.then_some("{{ file_dir }}"),
+                    );
+                    apply_overrides(&mut item, &[ov]);
+                    // The item crosses the frontend boundary before launch.
+                    let item =
+                        serde_json::from_str(&serde_json::to_string(&item).unwrap()).unwrap();
+                    let (replayed, _) = resolved_item(&item, &[], &config.vars);
+                    assert_eq!(replayed.path, prepared.path);
+                    if override_args {
+                        assert_eq!(replayed.args, ["exe", "{{os}}"]);
+                    } else {
+                        assert_eq!(replayed.args, prepared.args);
+                    }
+                    if override_workdir {
+                        assert_eq!(replayed.workdir.as_deref(), Some(TOOL_DIR));
+                    } else {
+                        assert_eq!(replayed.workdir, prepared.workdir);
+                    }
+                }
             }
         }
     }
