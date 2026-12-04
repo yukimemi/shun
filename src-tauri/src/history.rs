@@ -30,8 +30,18 @@ pub struct HistoryEntry {
     /// None = base entry (no args). Some = args entry, stored losslessly as Vec.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub args: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch: Option<HistoryLaunch>,
     pub count: u32,
     pub last_used: u64,
+}
+
+/// Resolved launch fields when the history arguments are template input, not process arguments.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HistoryLaunch {
+    pub path: String,
+    pub args: Vec<String>,
+    pub workdir: Option<String>,
 }
 
 // Old format for migration (version 1 / no version field)
@@ -153,6 +163,7 @@ fn migrate_from_old(old: OldHistory) -> History {
                     synthetic.push(HistoryEntry {
                         key: t.key.clone(),
                         args: Some(args_vec),
+                        launch: None,
                         count: 1,
                         last_used: t.last_used,
                     });
@@ -166,6 +177,7 @@ fn migrate_from_old(old: OldHistory) -> History {
         .map(|t| HistoryEntry {
             key: t.key,
             args: t.args,
+            launch: None,
             count: t.count,
             last_used: t.last_used,
         })
@@ -236,6 +248,7 @@ pub fn record(combined_key: &str, max_items: usize) {
             key: key.to_string(),
             // combined key からの復元は best-effort split
             args: args_str.map(|s| s.split_whitespace().map(String::from).collect()),
+            launch: None,
             count: 1,
             last_used: now,
         });
@@ -245,7 +258,7 @@ pub fn record(combined_key: &str, max_items: usize) {
 }
 
 /// extra_args ありで起動したとき: key+args を別エントリとして lossless に記録する。
-pub fn record_args(path: &str, args: &[String], max_items: usize) {
+pub fn record_args(path: &str, args: &[String], launch: Option<HistoryLaunch>, max_items: usize) {
     if args.is_empty() {
         return;
     }
@@ -263,10 +276,12 @@ pub fn record_args(path: &str, args: &[String], max_items: usize) {
     {
         entry.count += 1;
         entry.last_used = now;
+        entry.launch = launch;
     } else {
         history.entries.push(HistoryEntry {
             key: path.to_string(),
             args: Some(args.to_vec()),
+            launch,
             count: 1,
             last_used: now,
         });
@@ -337,6 +352,7 @@ mod tests {
         HistoryEntry {
             key: key.to_string(),
             args: args.map(|a| a.iter().map(|s| s.to_string()).collect()),
+            launch: None,
             count,
             last_used,
         }
@@ -382,6 +398,7 @@ mod tests {
         let hist = make_history(vec![HistoryEntry {
             key: "app".to_string(),
             args: Some(args.clone()),
+            launch: None,
             count: 1,
             last_used: 100,
         }]);

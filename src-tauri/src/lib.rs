@@ -333,7 +333,12 @@ fn launch_item(
         };
         // Config アイテムは name をキーに記録する（同じ exe を使う別エントリと区別するため）
         let record_key = item.history_lookup_key();
-        history::record_args(record_key, history_args, history_max_items);
+        let launch = path_consumes_args.then(|| history::HistoryLaunch {
+            path: prepared.path.clone(),
+            args: prepared.args.clone(),
+            workdir: prepared.workdir.clone(),
+        });
+        history::record_args(record_key, history_args, launch, history_max_items);
     } else {
         // args なし or History アイテムの再実行: そのままのキーで記録
         // Config アイテムは name をキーにする（同じ exe を共有する別アプリを区別するため）

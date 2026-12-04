@@ -181,9 +181,14 @@ pub fn resolve_launch(
     let ctx = build_template_context(extra_args, vars, item.source_file.as_deref());
     let mut engine = Engine::new();
     let (path, path_consumes_args) =
-        if extra_args.is_empty() && matches!(item.source, ItemSource::History) {
-            let history_ctx = build_template_context(&item.args, vars, item.source_file.as_deref());
-            render_field(&mut engine, &item.path, &history_ctx)
+        if extra_args.is_empty() && crate::utils::has_template_syntax(&item.path) {
+            let item_ctx = build_template_context(&item.args, vars, item.source_file.as_deref());
+            let fallback = render_field(&mut engine, &item.path, &item_ctx);
+            if matches!(item.source, ItemSource::History) || is_url(&fallback.0) {
+                fallback
+            } else {
+                render_field(&mut engine, &item.path, &ctx)
+            }
         } else {
             render_field(&mut engine, &item.path, &ctx)
         };
@@ -633,7 +638,10 @@ pub fn is_shell_prefix(s: &str) -> bool {
 }
 
 fn history_items(config: &Config) -> Vec<LaunchItem> {
-    let history = crate::history::load();
+    history_items_from(config, &crate::history::load())
+}
+
+fn history_items_from(config: &Config, history: &crate::history::History) -> Vec<LaunchItem> {
     history
         .entries
         .iter()
@@ -662,9 +670,15 @@ fn history_items(config: &Config) -> Vec<LaunchItem> {
                 let history_key = format!("{}\t{}", entry.key, args_display);
                 Some(LaunchItem {
                     name: format!("{} › {}", app_name, args_display),
-                    path: launch_path,
-                    args: args_vec.clone(),
-                    workdir: None,
+                    path: entry
+                        .launch
+                        .as_ref()
+                        .map_or(launch_path, |l| l.path.clone()),
+                    args: entry
+                        .launch
+                        .as_ref()
+                        .map_or_else(|| args_vec.clone(), |l| l.args.clone()),
+                    workdir: entry.launch.as_ref().and_then(|l| l.workdir.clone()),
                     source: ItemSource::History,
                     completion: CompletionType::None,
                     completion_list: vec![],
@@ -1642,16 +1656,55 @@ mod tests {
 
     #[test]
     fn history_path_template_reuses_original_input() {
-        let mut item = launch_fixture("https://example.com/{{ args_list[0] }}", &[], None);
-        let extra = strings(&["query"]);
-        let (prepared, path_consumes_args) = resolved_item(&item, &extra, &Default::default());
-        assert!(path_consumes_args);
-        assert_eq!(prepared.path, "https://example.com/query");
-        assert!(prepared.args.is_empty());
-        item.source = ItemSource::History;
-        item.args = extra;
-        let (replayed, _) = resolved_item(&item, &[], &Default::default());
-        assert_eq!(replayed.path, prepared.path);
+        for path in [
+            "https://example.com/{{ args_list[0] }}".to_string(),
+            format!("{TOOL_DIR}/{{% if args %}}tool{{% else %}}tool{{% endif %}}.exe"),
+        ] {
+            let mut app = app_entry("test", &path);
+            app.args = strings(&["--flag", "{{ args }}"]);
+            let item = launch_item_from_entry(&app);
+            let config = Config {
+                apps: vec![app],
+                ..Default::default()
+            };
+            let extra = strings(&["query"]);
+            let (prepared, path_consumes_args) = resolved_item(&item, &extra, &config.vars);
+            assert!(path_consumes_args);
+            assert_eq!(prepared.args, ["--flag", "query"]);
+            let history = crate::history::History {
+                entries: vec![crate::history::HistoryEntry {
+                    key: item.name.clone(),
+                    args: Some(extra),
+                    launch: Some(crate::history::HistoryLaunch {
+                        path: prepared.path.clone(),
+                        args: prepared.args.clone(),
+                        workdir: prepared.workdir.clone(),
+                    }),
+                    count: 1,
+                    last_used: 1,
+                }],
+                ..Default::default()
+            };
+            let history = serde_json::from_str(&serde_json::to_string(&history).unwrap()).unwrap();
+            let items = history_items_from(&config, &history);
+            let (replayed, _) = resolved_item(&items[0], &[], &config.vars);
+            assert_eq!(replayed.path, prepared.path);
+            assert_eq!(replayed.args, prepared.args);
+        }
+    }
+
+    #[test]
+    fn url_path_template_uses_configured_args_without_extra_input() {
+        let item = launch_fixture("https://example.com/{{ args }}", &["default"], None);
+        let vars = Default::default();
+        assert_eq!(
+            resolve_launch(&item, &[], &vars).path,
+            "https://example.com/default"
+        );
+        assert_eq!(
+            resolve_launch(&item, &strings(&["query"]), &vars).path,
+            "https://example.com/query"
+        );
     }
 
     #[test]
