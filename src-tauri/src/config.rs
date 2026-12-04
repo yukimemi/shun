@@ -488,35 +488,27 @@ const APPEND_KEYS: &[&str] = &["apps", "scan_dirs", "overrides"];
 /// サブテーブルをキー単位でマージするキー
 const TABLE_MERGE_KEYS: &[&str] = &["vars", "keybindings", "theme", "log"];
 
-// Keep native Tera 1 rendering until the loader can accept that renderer.
-// Tera 2's parser rejects valid Tera 1 dotted numeric indexing even with
-// compatibility filters/functions registered (see the comparative probe).
-fn expand_config_vars(root: &mut toml::Value) {
-    let vars: HashMap<String, String> = root
-        .get("vars")
-        .and_then(toml::Value::as_table)
-        .map(|table| {
-            table
-                .iter()
-                .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
-                .collect()
-        })
-        .unwrap_or_default();
+/// `{{ vars.* }}` / `{{ env.* }}` / `{{ os }}` (および `{% if os == "..." %}` 等の
+/// 制御構文) を解決する Tera コンテキストを作る。`{{ args }}` は対象外（launch 時に
+/// 別途処理される）。
+fn build_vars_ctx(vars: &HashMap<String, String>) -> tera::Context {
     let mut ctx = tera::Context::new();
-    ctx.insert("vars", &vars);
-    ctx.insert("env", &std::env::vars().collect::<HashMap<_, _>>());
+    ctx.insert("vars", vars);
+    let env_map: HashMap<String, String> = std::env::vars().collect();
+    ctx.insert("env", &env_map);
+    // "windows" | "macos" | "linux" など (`std::env::consts::OS`)。
+    // `[[apps]].path` / `hotkey` などを OS ごとに出し分けるのに使う。
     ctx.insert("os", std::env::consts::OS);
-    if let Some(table) = root.as_table_mut() {
-        for (key, value) in table {
-            if key != "vars" {
-                expand_value(value, &ctx);
-            }
-        }
-    }
+    ctx
 }
 
-fn expand_value(value: &mut toml::Value, ctx: &tera::Context) {
-    match value {
+/// toml::Value ツリーの全 String を Tera で展開する（再帰）。
+///
+/// `args` / `file_*` など launch 時にしか決まらない変数を参照する文字列は
+/// ここでは展開せず、そのまま launch 時に回す。`{% if args %}` のような制御構文は
+/// 未定義 ident が黙って false 扱いになり、ここで展開するとブロックごと消えてしまうため。
+fn expand_value(val: &mut toml::Value, ctx: &tera::Context) {
+    match val {
         toml::Value::String(s)
             if crate::utils::has_template_syntax(s)
                 && !crate::utils::references_launch_time_var(s) =>
@@ -525,50 +517,87 @@ fn expand_value(value: &mut toml::Value, ctx: &tera::Context) {
                 *s = rendered;
             }
         }
-        toml::Value::Array(items) => items.iter_mut().for_each(|v| expand_value(v, ctx)),
-        toml::Value::Table(table) => table.iter_mut().for_each(|(_, v)| expand_value(v, ctx)),
+        toml::Value::Array(arr) => arr.iter_mut().for_each(|v| expand_value(v, ctx)),
+        toml::Value::Table(t) => t.iter_mut().for_each(|(_, v)| expand_value(v, ctx)),
         _ => {}
     }
 }
 
+/// マージ済み toml::Value 全体を vars/env/os で展開する。[vars] セクション自体は
+/// 展開しない。`vars` が空でも `{{ env.* }}` / `{{ os }}` は常に使えるようにするため、
+/// 空チェックでの早期リターンはしない。
+fn expand_config_vars(root: &mut toml::Value, vars: &HashMap<String, String>) {
+    let ctx = build_vars_ctx(vars);
+    if let toml::Value::Table(table) = root {
+        for (key, v) in table.iter_mut() {
+            if key != "vars" {
+                expand_value(v, &ctx);
+            }
+        }
+    }
+}
+
+/// extra を base にマージする（toml::Value レベル）。
+/// - APPEND_KEYS: 配列を末尾に追記（非配列同士・型不一致は上書き）
+/// - TABLE_MERGE_KEYS: サブテーブルをキー単位でシャローマージ（extra が優先）
+/// - その他: extra で上書き
+///
+/// Why not whole-table `teravars::deep_merge`: `deep_merge` recursively merges
+/// every table and appends every array, whereas shun only appends `APPEND_KEYS`
+/// and shallow-merges `TABLE_MERGE_KEYS` while replacing all other tables/arrays
+/// (including nested entries under `TABLE_MERGE_KEYS` and unknown top-level keys).
+/// A future loader migration must use the explicit merge policies.
 fn merge_toml(base: &mut toml::Value, extra: toml::Value) {
-    let (toml::Value::Table(base), toml::Value::Table(extra)) = (base, extra) else {
+    let (toml::Value::Table(base_t), toml::Value::Table(extra_t)) = (base, extra) else {
         return;
     };
-    for (key, extra_value) in extra {
+    for (key, extra_val) in extra_t {
         if APPEND_KEYS.contains(&key.as_str()) {
-            if let Some(toml::Value::Array(base_array)) = base.get_mut(&key) {
-                if let toml::Value::Array(extra_array) = extra_value {
-                    base_array.extend(extra_array);
+            if let Some(toml::Value::Array(base_arr)) = base_t.get_mut(&key) {
+                if let toml::Value::Array(extra_arr) = extra_val {
+                    base_arr.extend(extra_arr);
                     continue;
                 }
             }
         } else if TABLE_MERGE_KEYS.contains(&key.as_str()) {
-            if let Some(toml::Value::Table(base_table)) = base.get_mut(&key) {
-                if let toml::Value::Table(extra_table) = extra_value {
-                    base_table.extend(extra_table);
+            if let Some(toml::Value::Table(base_sub)) = base_t.get_mut(&key) {
+                if let toml::Value::Table(extra_sub) = extra_val {
+                    base_sub.extend(extra_sub);
                     continue;
                 }
             }
         }
-        base.insert(key, extra_value);
+        base_t.insert(key, extra_val);
     }
 }
 
-fn read_toml_value(path: &Path, warnings: &mut Vec<(String, String)>) -> toml::Value {
-    let error = match std::fs::read_to_string(path) {
-        Ok(content) => match toml::from_str(&content) {
-            Ok(value) => return value,
-            Err(error) => error.to_string(),
+/// ファイルを toml::Value として読み込む。失敗時は空テーブルを返し warnings に追記。
+fn read_toml_value(path: &Path, name: &str, warnings: &mut Vec<(String, String)>) -> toml::Value {
+    match std::fs::read_to_string(path) {
+        Ok(content) => match toml::from_str::<toml::Value>(&content) {
+            Ok(v) => v,
+            Err(e) => {
+                warnings.push((name.to_string(), e.to_string()));
+                toml::Value::Table(Default::default())
+            }
         },
-        Err(error) => format!("Failed to read: {error}"),
-    };
-    let name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    warnings.push((name, error));
-    toml::Value::Table(Default::default())
+        Err(e) => {
+            warnings.push((name.to_string(), format!("Failed to read: {e}")));
+            toml::Value::Table(Default::default())
+        }
+    }
+}
+
+/// toml::Value から vars セクションを抽出する。
+fn extract_vars(root: &toml::Value) -> HashMap<String, String> {
+    root.get("vars")
+        .and_then(|v| v.as_table())
+        .map(|t| {
+            t.iter()
+                .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 pub fn config_path() -> PathBuf {
@@ -600,17 +629,27 @@ pub fn config_dir() -> PathBuf {
     resolve_config_dir(dirs_next::home_dir(), fallback)
 }
 
-/// Alphabetical extras, including entries whose contents cannot be read.
+/// 指定ディレクトリ内の `config.*.toml` ファイルをアルファベット順に返す（`config.toml` 自身は除く）。
+///
+/// Why not `teravars::discover_config_files`: defaults filter via `path.is_file()`
+/// (dropping dangling symlinks and directories), reject `config..toml`, fail
+/// on enumeration errors, and rank `config.local.toml` last. The configurable
+/// discovery API addresses those differences, but 0.9.0 still skips non-Unicode
+/// filenames that shun historically includes using lossy conversion.
 pub(crate) fn extra_config_files_in(dir: &Path) -> Vec<PathBuf> {
     let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
+        .ok()
         .into_iter()
         .flatten()
         .flatten()
-        .filter_map(|entry| {
-            let path = entry.path();
-            let name = path.file_name()?.to_string_lossy();
-            (name.starts_with("config.") && name.ends_with(".toml") && name != "config.toml")
-                .then_some(path)
+        .filter_map(|e| {
+            let path = e.path();
+            let name = path.file_name()?.to_string_lossy().to_string();
+            if name.starts_with("config.") && name.ends_with(".toml") && name != "config.toml" {
+                Some(path)
+            } else {
+                None
+            }
         })
         .collect();
     files.sort();
@@ -642,22 +681,46 @@ fn teravars_report(dir: &Path) -> teravars::LoadReport {
 
 fn merged_config(dir: &Path) -> (toml::Value, Vec<(String, String)>) {
     let mut warnings = Vec::new();
-    let mut merged = read_toml_value(&dir.join("config.toml"), &mut warnings);
-    let local = dir.join("config.local.toml");
-    for extra in extra_config_files_in(dir) {
-        if extra != local {
-            merge_toml(&mut merged, read_toml_value(&extra, &mut warnings));
+    let mut merged = read_toml_value(&dir.join("config.toml"), "config.toml", &mut warnings);
+    let local_path = dir.join("config.local.toml");
+    for extra_path in extra_config_files_in(dir) {
+        if extra_path == local_path {
+            continue;
         }
+        let fname = extra_path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let extra = read_toml_value(&extra_path, &fname, &mut warnings);
+        merge_toml(&mut merged, extra);
     }
-    if local.exists() {
-        merge_toml(&mut merged, read_toml_value(&local, &mut warnings));
+    if local_path.exists() {
+        let fname = local_path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| "config.local.toml".to_string());
+        let extra = read_toml_value(&local_path, &fname, &mut warnings);
+        merge_toml(&mut merged, extra);
     }
-    expand_config_vars(&mut merged);
+    let vars = extract_vars(&merged);
+    expand_config_vars(&mut merged, &vars);
     (merged, warnings)
 }
 
-/// Load valid TOML before rendering string values; document-level blocks
-/// remain invalid TOML and quoted templated keys remain literal.
+/// Load base, alphabetical extras, then local.
+///
+/// Why not `teravars::load_merged_with`: v0.7.0 rendered raw TOML, breaking
+/// Windows backslashes, unresolved expressions and final-var overrides; also
+/// lacked per-root recovery and preservation of raw vars and runtime blocks.
+/// v0.8.0 added merge-before-render and recovery, but rejected independent
+/// roots with the same identity, indirect runtime expansion and comment-only
+/// literals. v0.9.0 resolves those three differences with opt-in policies;
+/// its Tera 2 parser still cannot render valid Tera 1 load-time syntax such as
+/// dotted numeric array indices. The pinned probes show both the improvements
+/// and the remaining blocker. Keep native loading until compatible rendering
+/// is available or the owner explicitly accepts changed template semantics.
+/// Document-level blocks remain invalid TOML; quoted templated keys stay
+/// literal. Per-source rendering is not equivalent.
 pub(crate) fn load_config_from_dir(dir: &Path) -> (Config, Vec<(String, String)>) {
     let path = dir.join("config.toml");
 
@@ -892,6 +955,7 @@ mod tests {
 
         let report = teravars_report(root);
         assert!(report.error.is_none() && report.diagnostics.is_empty());
+        assert!(!report.rendered.merged.config.contains_key("include"));
         let cfg: Config = toml::Value::Table(report.rendered.merged.config)
             .try_into()
             .unwrap();
@@ -901,6 +965,12 @@ mod tests {
             ["leaf", "parent", "base"]
         );
         assert_eq!(cfg.apps[0].path, "/local/leaf");
+
+        // Until migration, include is an ignored unknown key in production.
+        let (native, warnings) = load_config_from_dir(root);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(native.apps.len(), 1);
+        assert_eq!(native.apps[0].name, "base");
     }
 
     #[test]
@@ -940,6 +1010,12 @@ mod tests {
         assert_eq!(cfg.max_items, 3);
         assert_eq!(cfg.apps.len(), 1);
         assert_eq!(cfg.apps[0].name, "good");
+
+        let (native, warnings) = load_config_from_dir(root);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(native.window_width, 700);
+        assert_eq!(native.max_items, 3);
+        assert!(native.apps.is_empty());
     }
 
     #[test]
@@ -994,6 +1070,34 @@ args = ["{% for a in args_list %}{{ a }}{% endfor %}", "{% if file_ext %}x{% end
         assert_eq!(cfg.apps[0].args[3], "fallback");
         assert_eq!(cfg.apps[0].args[4], "fallback");
         assert_eq!(cfg.apps[0].args[5], "/tmp");
+    }
+
+    #[test]
+    fn bare_runtime_word_preserves_launch_template() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("config.toml"),
+            "[vars]\nlabel = 'hello'\n[[apps]]\nname = 'Tool'\npath = 'tool'\nargs = ['args {{ vars.label }}']\n",
+        )
+        .unwrap();
+        let (cfg, warnings) = load_config_from_dir(dir.path());
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(cfg.apps[0].args[0], "args {{ vars.label }}");
+        let ctx = crate::apps::build_template_context(&["extra".to_string()], &cfg.vars, None);
+        assert_eq!(
+            crate::apps::render_template(&cfg.apps[0].args[0], &ctx),
+            "args hello"
+        );
+
+        // launch_with_extra uses template syntax in the loaded arguments to
+        // decide whether to append extra arguments. Teravars renders this
+        // string eagerly, changing that decision even with exact deferrals.
+        let report = teravars_report(dir.path());
+        assert!(report.error.is_none() && report.diagnostics.is_empty());
+        assert_eq!(
+            report.rendered.merged.config["apps"][0]["args"][0].as_str(),
+            Some("args hello")
+        );
     }
 
     #[test]

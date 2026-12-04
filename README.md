@@ -545,7 +545,7 @@ Config files must be valid TOML before templates are evaluated. Load-time render
 
 Document-level template blocks (for example, `{% if %}` around a table) and templated TOML keys are not supported. Invalid TOML is skipped with a warning, and quoted keys are kept literally rather than rendered.
 
-The teravars migration remains blocked: its 0.9.0 merge-before-render loader uses Tera 2, which does not accept Tera 1 dotted numeric array indices such as `items.0` in load-time templates. Both load-time and launch-time rendering therefore continue to use Tera 1. Teravars-style `include` directives are not supported; use `config.*.toml` override files instead.
+The teravars migration remains blocked: its 0.9.0 merge-before-render loader uses Tera 2, which does not accept Tera 1 dotted numeric array indices such as `items.0` in load-time templates. Its runtime-reference detection also renders arguments such as `args {{ vars.label }}` at load time, changing whether extra arguments are forwarded at launch. Both load-time and launch-time rendering therefore continue to use Tera 1. Teravars-style `include` directives are not supported; use `config.*.toml` override files instead.
 
 </details>
 
