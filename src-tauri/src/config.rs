@@ -574,30 +574,38 @@ fn teravars_report(dir: &Path) -> teravars::LoadReport {
     teravars::load_merged_report(paths, &mut teravars::Engine::new(), &ctx, &loader_options())
 }
 
-fn merged_config(dir: &Path) -> (toml::Value, Vec<(String, String)>) {
+fn diagnostic_warning(diagnostic: teravars::LoadDiagnostic) -> (String, String) {
     use teravars::DiagnosticKind;
-    let report = teravars_report(dir);
-    let warnings = report
+    let source = diagnostic.location.source;
+    let name = source
+        .as_path()
+        .and_then(Path::file_name)
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| source.to_string());
+    let mut message = match diagnostic.kind {
+        DiagnosticKind::SourceToml(e) | DiagnosticKind::RenderedToml(e) => e.to_string(),
+        DiagnosticKind::InvalidInclude(e) | DiagnosticKind::Other(e) => e.to_string(),
+    };
+    for parent in diagnostic.included_from.iter().rev() {
+        message.push_str(&format!("\nIncluded from {}", parent.source));
+    }
+    (name, message)
+}
+
+fn merged_config(report: teravars::LoadReport) -> (Option<toml::Value>, Vec<(String, String)>) {
+    let mut warnings: Vec<_> = report
         .diagnostics
         .into_iter()
-        .map(|diagnostic| {
-            let source = diagnostic.location.source;
-            let name = source
-                .as_path()
-                .and_then(Path::file_name)
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| source.to_string());
-            let mut message = match diagnostic.kind {
-                DiagnosticKind::SourceToml(e) | DiagnosticKind::RenderedToml(e) => e.to_string(),
-                DiagnosticKind::InvalidInclude(e) | DiagnosticKind::Other(e) => e.to_string(),
-            };
-            for parent in diagnostic.included_from.iter().rev() {
-                message.push_str(&format!("\nIncluded from {}", parent.source));
-            }
-            (name, message)
-        })
+        .map(diagnostic_warning)
         .collect();
-    (toml::Value::Table(report.rendered.merged.config), warnings)
+    if let Some(error) = report.error {
+        warnings.push(("config.toml".to_string(), error.to_string()));
+        return (None, warnings);
+    }
+    (
+        Some(toml::Value::Table(report.rendered.merged.config)),
+        warnings,
+    )
 }
 
 /// Load valid TOML before rendering string values; document-level blocks
@@ -613,7 +621,10 @@ pub(crate) fn load_config_from_dir(dir: &Path) -> (Config, Vec<(String, String)>
         return (Config::default(), Vec::new());
     }
 
-    let (merged, mut warnings) = merged_config(dir);
+    let (merged, mut warnings) = merged_config(teravars_report(dir));
+    let Some(merged) = merged else {
+        return (Config::default(), warnings);
+    };
 
     // ③ 展開済み toml::Value を Config にパース
     let config = toml::to_string(&merged)
@@ -796,6 +807,23 @@ fn merge_local_config(base: &mut Config, local_content: &str) -> Result<(), Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fatal_load_report_rejects_merged_config_and_surfaces_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "invalid = [").unwrap();
+        let report = teravars::load_merged_report(
+            [path],
+            &mut teravars::Engine::new(),
+            &teravars::Context::new(),
+            &loader_options().recover_errors(false),
+        );
+        let message = report.error.as_ref().unwrap().to_string();
+        let (merged, warnings) = merged_config(report);
+        assert!(merged.is_none());
+        assert!(warnings.contains(&("config.toml".to_string(), message)));
+    }
 
     #[test]
     fn teravars_nested_includes_use_final_vars_and_include_first_precedence() {
@@ -1689,8 +1717,9 @@ path = "extra"
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("config.toml"), base_content).unwrap();
         std::fs::write(dir.path().join("config.local.toml"), extra_content).unwrap();
-        let (base, warnings) = merged_config(dir.path());
+        let (base, warnings) = merged_config(teravars_report(dir.path()));
         assert!(warnings.is_empty(), "{warnings:?}");
+        let base = base.unwrap();
 
         // APPEND_KEYS are appended
         let apps = base["apps"].as_array().unwrap();
@@ -1728,8 +1757,9 @@ path = "extra"
         // Malformed table-on-table under an APPEND_KEYS entry still replaces rather than deep-merging
         std::fs::write(dir.path().join("config.toml"), "[apps]\na = 1\n").unwrap();
         std::fs::write(dir.path().join("config.local.toml"), "[apps]\nb = 2\n").unwrap();
-        let (malformed_base, warnings) = merged_config(dir.path());
+        let (malformed_base, warnings) = merged_config(teravars_report(dir.path()));
         assert!(warnings.is_empty(), "{warnings:?}");
+        let malformed_base = malformed_base.unwrap();
         assert!(malformed_base["apps"].get("a").is_none());
         assert_eq!(malformed_base["apps"]["b"].as_integer(), Some(2));
     }
