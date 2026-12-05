@@ -1,6 +1,8 @@
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
+use teravars::{Context, Engine};
+
 use crate::config::{AppEntry, AppOverride, CompletionType, Config, ScanDir};
 
 /// `[[apps]]` エントリ (`item.name` をキーに) が最後に spawn したプロセスの pid。
@@ -49,10 +51,20 @@ pub struct LaunchItem {
     /// history での sort キー。`path\targs` 形式。None なら path を使う。
     #[serde(default)]
     pub history_key: Option<String>,
+    /// History template input and which saved fields were replaced by current overrides.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_input: Option<HistoryInput>,
     /// override で path が差し替えられた場合の元ファイルパス。
     /// テンプレート内で {{ file_path }} 等として参照できる。
     #[serde(default)]
     pub source_file: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HistoryInput {
+    args: Vec<String>,
+    render_args: bool,
+    render_workdir: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -82,16 +94,48 @@ impl LaunchItem {
     }
 }
 
-pub fn render_template(template: &str, ctx: &tera::Context) -> String {
-    tera::Tera::one_off(template, ctx, false).unwrap_or_else(|_| template.to_string())
+/// Render one launch-time string with native Tera 2. A template that cannot be rendered
+/// (unknown filter, undefined variable, syntax error) is returned verbatim.
+pub fn render_template(template: &str, ctx: &Context) -> String {
+    render_field(&mut Engine::new(), template, ctx).0
+}
+
+/// Name under which each field is analysed; Tera 2's documented
+/// `get_template_variables` reports which context roots it references.
+const FIELD_TEMPLATE: &str = "shun-launch-field";
+
+/// Render `template`, returning the text and whether it references the extra-argument
+/// variables (`args` / `args_list`). The reference set comes from Tera's own analysis of the
+/// parsed template, so literal words such as `"args"` inside text or string literals, and
+/// members such as `vars.args`, are not references.
+fn render_field(engine: &mut Engine, template: &str, ctx: &Context) -> (String, bool) {
+    if !crate::utils::has_template_syntax(template) {
+        return (template.to_string(), false);
+    }
+    let tera = engine.tera_mut();
+    if tera.add_raw_template(FIELD_TEMPLATE, template).is_err() {
+        return (template.to_string(), false);
+    }
+    let uses_args = tera
+        .get_template_variables(FIELD_TEMPLATE)
+        .map(|names| {
+            crate::config::LAUNCH_TIME_NAMES
+                .iter()
+                .any(|n| names.contains(n))
+        })
+        .unwrap_or(false);
+    match engine.render(template, ctx) {
+        Ok(rendered) => (rendered, uses_args),
+        Err(_) => (template.to_string(), false),
+    }
 }
 
 pub fn build_template_context(
     extra_args: &[String],
     vars: &std::collections::HashMap<String, String>,
     source_file: Option<&str>,
-) -> tera::Context {
-    let mut ctx = tera::Context::new();
+) -> Context {
+    let mut ctx = Context::new();
     ctx.insert("args", &extra_args.join(" "));
     ctx.insert("args_list", extra_args);
     let env_map: std::collections::HashMap<String, String> = std::env::vars().collect();
@@ -124,58 +168,141 @@ pub fn build_template_context(
     ctx
 }
 
+/// `path` / `args` / `workdir` after launch-time rendering.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedLaunch {
+    pub path: String,
+    pub args: Vec<String>,
+    pub workdir: Option<String>,
+    pub(crate) path_consumes_args: bool,
+}
+
+/// Render an item's launch-time templates and decide where `extra_args` go.
+///
+/// If `path` or any `args` entry references `args` / `args_list` (in a value or a control
+/// block, directly or through a variable that already expanded to such a reference at load
+/// time) the extra arguments are consumed by the template. Otherwise they are appended to the
+/// rendered `args`; `workdir` templates never consume them.
+pub fn resolve_launch(
+    item: &LaunchItem,
+    extra_args: &[String],
+    vars: &std::collections::HashMap<String, String>,
+) -> ResolvedLaunch {
+    let mut engine = Engine::new();
+    if let Some(input) = item
+        .history_input
+        .as_ref()
+        .filter(|_| matches!(item.source, ItemSource::History) && extra_args.is_empty())
+    {
+        let path_ctx = build_template_context(&input.args, vars, item.source_file.as_deref());
+        let (path, path_consumes_args) = render_field(&mut engine, &item.path, &path_ctx);
+        return ResolvedLaunch {
+            path,
+            args: if input.render_args {
+                item.args
+                    .iter()
+                    .map(|a| render_field(&mut engine, a, &path_ctx).0)
+                    .collect()
+            } else {
+                item.args.clone()
+            },
+            workdir: if input.render_workdir {
+                item.workdir
+                    .as_deref()
+                    .map(|w| render_field(&mut engine, w, &path_ctx).0)
+            } else {
+                item.workdir.clone()
+            },
+            path_consumes_args,
+        };
+    }
+    let ctx = build_template_context(extra_args, vars, item.source_file.as_deref());
+    let (path, path_consumes_args) =
+        if extra_args.is_empty() && crate::utils::has_template_syntax(&item.path) {
+            let item_ctx = build_template_context(&item.args, vars, item.source_file.as_deref());
+            let fallback = render_field(&mut engine, &item.path, &item_ctx);
+            if matches!(item.source, ItemSource::History) || is_url(&fallback.0) {
+                fallback
+            } else {
+                render_field(&mut engine, &item.path, &ctx)
+            }
+        } else {
+            render_field(&mut engine, &item.path, &ctx)
+        };
+    let mut consumed = path_consumes_args;
+    let mut args = Vec::with_capacity(item.args.len() + extra_args.len());
+    for arg in &item.args {
+        let (rendered, uses_args) = render_field(&mut engine, arg, &ctx);
+        consumed |= uses_args;
+        args.push(rendered);
+    }
+    let workdir = item
+        .workdir
+        .as_deref()
+        .map(|w| render_field(&mut engine, w, &ctx).0);
+    if !consumed {
+        args.extend(extra_args.iter().cloned());
+    }
+    ResolvedLaunch {
+        path,
+        args,
+        workdir,
+        path_consumes_args,
+    }
+}
+
 pub fn launch_with_extra(
     item: &LaunchItem,
     extra_args: Vec<String>,
     vars: &std::collections::HashMap<String, String>,
 ) -> Result<(), String> {
-    // path / args / workdir にテンプレートマーカーがあれば展開
-    let has_template = crate::utils::has_template_syntax(&item.path)
-        || item
-            .args
-            .iter()
-            .any(|a| crate::utils::has_template_syntax(a))
-        || item
-            .workdir
-            .as_deref()
-            .is_some_and(crate::utils::has_template_syntax);
-    if has_template || !extra_args.is_empty() {
-        let ctx = build_template_context(&extra_args, vars, item.source_file.as_deref());
-        let rendered_path = render_template(&item.path, &ctx);
-        let rendered_args: Vec<String> =
-            item.args.iter().map(|a| render_template(a, &ctx)).collect();
-        let rendered_workdir = item.workdir.as_deref().map(|w| render_template(w, &ctx));
+    launch(&resolved_item(item, &extra_args, vars).0)
+}
 
-        let path_rendered = rendered_path != item.path;
-        let args_rendered = rendered_args != item.args;
-        let workdir_rendered = rendered_workdir.as_deref() != item.workdir.as_deref();
+/// `item` with its templates rendered and `extra_args` placed by `resolve_launch`.
+pub(crate) fn resolved_item(
+    item: &LaunchItem,
+    extra_args: &[String],
+    vars: &std::collections::HashMap<String, String>,
+) -> (LaunchItem, bool) {
+    let resolved = resolve_launch(item, extra_args, vars);
+    let mut item = item.clone();
+    item.path = resolved.path;
+    item.args = resolved.args;
+    item.workdir = resolved.workdir;
+    (item, resolved.path_consumes_args)
+}
 
-        if path_rendered || args_rendered || workdir_rendered {
-            let mut item_rendered = item.clone();
-            item_rendered.path = rendered_path;
-            // path か args がテンプレートで変化した → extra_args はテンプレート経由で渡り済み
-            // workdir だけ変化した（args テンプレートなし）→ extra_args は args 末尾に追加
-            item_rendered.args = if path_rendered || args_rendered {
-                rendered_args
-            } else {
-                let mut a = rendered_args;
-                a.extend(extra_args);
-                a
-            };
-            item_rendered.workdir = rendered_workdir.or_else(|| item.workdir.clone());
-            return launch(&item_rendered);
-        }
-    }
-
-    // テンプレートなし: 従来どおり extra_args を末尾に追加
-    let mut all_args = item.args.clone();
-    all_args.extend(extra_args);
-    let mut item_with_args = item.clone();
-    item_with_args.args = all_args;
-    launch(&item_with_args)
+/// The process-level effect of launching an item, before anything is executed.
+pub(crate) enum LaunchPlan {
+    /// Spawn this command (program, arguments and working directory are final).
+    Spawn(std::process::Command),
+    /// Hand the file to its OS association.
+    OpenAssociated(String),
 }
 
 pub fn launch(item: &LaunchItem) -> Result<(), String> {
+    match launch_plan(item) {
+        LaunchPlan::OpenAssociated(path) => {
+            tauri_plugin_opener::open_path(&path, None::<&str>).map_err(|e| e.to_string())
+        }
+        LaunchPlan::Spawn(mut cmd) => {
+            let delegated_to_open = cmd.get_program() == "open";
+            let child = cmd.spawn().map_err(|e| e.to_string())?;
+            // `open` 経由の起動は、spawn した pid が `open` 自体（すぐ終了する）でアプリ本体ではない
+            // ため記録しない — 記録すると macOS の activate_after_launch が決して現れない pid を
+            // 待ち続けてしまう。`open` はそれ自体がアプリを前面化するので、後段の特定は不要。
+            if !delegated_to_open {
+                record_launched_pid(&item.name, child.id());
+            }
+            Ok(())
+        }
+    }
+}
+
+/// `launch` が実行する内容（実行ファイル・引数・作業ディレクトリ）を組み立てる。
+/// 実際のプロセス起動はしないので、テストで最終的な Command を検査できる。
+pub(crate) fn launch_plan(item: &LaunchItem) -> LaunchPlan {
     let path = crate::utils::expand_path(&item.path);
     // Windows: 内部正規化（/ 統一）を OS ネイティブ形式（\）に戻す
     #[cfg(target_os = "windows")]
@@ -201,7 +328,7 @@ pub fn launch(item: &LaunchItem) -> Result<(), String> {
 
     // Windows の .lnk / .cmd / .bat ファイルは cmd /c で起動
     #[cfg(target_os = "windows")]
-    let mut cmd = {
+    let cmd = {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x08000000;
         const CREATE_NEW_CONSOLE: u32 = 0x00000010;
@@ -261,8 +388,7 @@ pub fn launch(item: &LaunchItem) -> Result<(), String> {
                     // .exe 以外の非スクリプトファイル (.xlsx, .pdf, .py 等) かつ
                     // args/workdir 指定なし → OS 関連付けで開く
                     if expanded_args.is_empty() && item.workdir.is_none() {
-                        return tauri_plugin_opener::open_path(&path, None::<&str>)
-                            .map_err(|e| e.to_string());
+                        return LaunchPlan::OpenAssociated(path);
                     }
                     cmd
                 }
@@ -296,8 +422,7 @@ pub fn launch(item: &LaunchItem) -> Result<(), String> {
                 .map(|m| m.permissions().mode() & 0o111 != 0)
                 .unwrap_or(true);
             if !is_executable && expanded_args.is_empty() && item.workdir.is_none() {
-                return tauri_plugin_opener::open_path(&path, None::<&str>)
-                    .map_err(|e| e.to_string());
+                return LaunchPlan::OpenAssociated(path);
             }
             cmd
         }
@@ -312,15 +437,7 @@ pub fn launch(item: &LaunchItem) -> Result<(), String> {
         cmd.env("PATH", resolved);
     }
 
-    let delegated_to_open = cmd.get_program() == "open";
-    let child = cmd.spawn().map_err(|e| e.to_string())?;
-    // `open` 経由の起動は、spawn した pid が `open` 自体（すぐ終了する）でアプリ本体ではない
-    // ため記録しない — 記録すると macOS の activate_after_launch が決して現れない pid を
-    // 待ち続けてしまう。`open` はそれ自体がアプリを前面化するので、後段の特定は不要。
-    if !delegated_to_open {
-        record_launched_pid(&item.name, child.id());
-    }
-    Ok(())
+    LaunchPlan::Spawn(cmd)
 }
 
 #[cfg(target_os = "windows")]
@@ -484,9 +601,15 @@ pub fn apply_overrides(item: &mut LaunchItem, overrides: &[AppOverride]) {
     }
     if let Some(ref v) = ov.args {
         item.args = v.clone();
+        if let Some(input) = &mut item.history_input {
+            input.render_args = true;
+        }
     }
     if ov.workdir.is_some() {
         item.workdir = ov.workdir.clone();
+        if let Some(input) = &mut item.history_input {
+            input.render_workdir = true;
+        }
     }
 }
 
@@ -558,7 +681,10 @@ pub fn is_shell_prefix(s: &str) -> bool {
 }
 
 fn history_items(config: &Config) -> Vec<LaunchItem> {
-    let history = crate::history::load();
+    history_items_from(config, &crate::history::load())
+}
+
+fn history_items_from(config: &Config, history: &crate::history::History) -> Vec<LaunchItem> {
     history
         .entries
         .iter()
@@ -588,14 +714,22 @@ fn history_items(config: &Config) -> Vec<LaunchItem> {
                 Some(LaunchItem {
                     name: format!("{} › {}", app_name, args_display),
                     path: launch_path,
-                    args: args_vec.clone(),
-                    workdir: None,
+                    args: entry
+                        .launch
+                        .as_ref()
+                        .map_or_else(|| args_vec.clone(), |l| l.args.clone()),
+                    workdir: entry.launch.as_ref().and_then(|l| l.workdir.clone()),
                     source: ItemSource::History,
                     completion: CompletionType::None,
                     completion_list: vec![],
                     completion_command: None,
                     completion_search_mode: None,
                     history_key: Some(history_key),
+                    history_input: entry.launch.as_ref().map(|_| HistoryInput {
+                        args: args_vec.clone(),
+                        render_args: false,
+                        render_workdir: false,
+                    }),
                     source_file: None,
                 })
             } else if is_url(&entry.key) && !crate::utils::has_template_syntax(&entry.key) {
@@ -611,6 +745,7 @@ fn history_items(config: &Config) -> Vec<LaunchItem> {
                     completion_command: None,
                     completion_search_mode: None,
                     history_key: None,
+                    history_input: None,
                     source_file: None,
                 })
             } else if is_path(&entry.key) {
@@ -625,6 +760,7 @@ fn history_items(config: &Config) -> Vec<LaunchItem> {
                     completion_command: None,
                     completion_search_mode: None,
                     history_key: None,
+                    history_input: None,
                     source_file: None,
                 })
             } else {
@@ -646,6 +782,7 @@ pub(crate) fn launch_item_from_entry(app: &AppEntry) -> LaunchItem {
         completion_command: app.completion_command.clone(),
         completion_search_mode: app.completion_search_mode.clone(),
         history_key: None,
+        history_input: None,
         source_file: None,
     }
 }
@@ -707,6 +844,7 @@ fn collect_files(
                 completion_command: None,
                 completion_search_mode: None,
                 history_key: None,
+                history_input: None,
                 source_file: None,
             });
         }
@@ -760,6 +898,7 @@ fn collect_lnk_files(dir: &Path, items: &mut Vec<LaunchItem>) {
                 completion_command: None,
                 completion_search_mode: None,
                 history_key: None,
+                history_input: None,
                 source_file: None,
             });
         }
@@ -814,6 +953,7 @@ fn collect_app_bundles(dir: &Path, items: &mut Vec<LaunchItem>) {
                     completion_command: None,
                     completion_search_mode: None,
                     history_key: None,
+                    history_input: None,
                     source_file: None,
                 });
             }
@@ -893,6 +1033,7 @@ fn parse_desktop_file(path: &Path) -> Option<LaunchItem> {
         completion_command: None,
         completion_search_mode: None,
         history_key: None,
+        history_input: None,
         source_file: None,
     })
 }
@@ -1071,7 +1212,7 @@ mod tests {
     #[test]
     fn template_args_urlencode() {
         let ctx = build_template_context(&["hello world".to_string()], &Default::default(), None);
-        let result = render_template("{{ args | urlencode }}", &ctx);
+        let result = render_template(r#"{{ args | replace(from=" ", to="%20") }}"#, &ctx);
         assert_eq!(result, "hello%20world");
     }
 
@@ -1105,7 +1246,7 @@ mod tests {
             None,
         );
         let result = render_template(
-            "https://www.google.com/search?q={{ args | urlencode }}",
+            r#"https://www.google.com/search?q={{ args | replace(from=" ", to="%20") }}"#,
             &ctx,
         );
         assert_eq!(
@@ -1436,29 +1577,309 @@ mod tests {
         assert_eq!(render_template("{{ file_dir }}", &ctx), "C:/docs");
     }
 
-    // --- launch_with_extra merges args ---
+    // --- launch resolution and actual process arguments ---
 
-    #[test]
-    fn launch_with_extra_merges_item_and_extra_args() {
-        let item = LaunchItem {
+    const TOOL_DIR: &str = if cfg!(windows) {
+        "C:/shun-test"
+    } else {
+        "/shun-test"
+    };
+
+    fn launch_fixture(path: &str, args: &[&str], workdir: Option<&str>) -> LaunchItem {
+        LaunchItem {
             name: "test".to_string(),
-            path: "echo".to_string(),
-            args: vec!["--flag".to_string()],
-            workdir: None,
+            path: path.to_string(),
+            args: args.iter().map(|a| a.to_string()).collect(),
+            workdir: workdir.map(String::from),
             source: ItemSource::Config,
             completion: CompletionType::None,
             completion_list: vec![],
             completion_command: None,
             completion_search_mode: None,
             history_key: None,
+            history_input: None,
             source_file: None,
+        }
+    }
+
+    fn strings(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// The program, arguments and working directory handed to process execution.
+    fn spawned(
+        item: &LaunchItem,
+        extra: &[&str],
+        vars: &std::collections::HashMap<String, String>,
+    ) -> (String, Vec<String>, Option<String>) {
+        let LaunchPlan::Spawn(cmd) = launch_plan(&resolved_item(item, &strings(extra), vars).0)
+        else {
+            panic!("expected a spawned command");
         };
-        // launch_with_extra builds merged args internally; we verify it doesn't panic
-        // by using an extra_args that won't actually spawn anything harmful
-        // (echo exits cleanly)
-        let result = launch_with_extra(&item, vec!["extra".to_string()], &Default::default());
-        // On CI echo may or may not be available, so just assert no arg-construction panic
-        let _ = result;
+        let norm = |s: &std::ffi::OsStr| s.to_string_lossy().replace('\\', "/");
+        (
+            norm(cmd.get_program()),
+            cmd.get_args().map(norm).collect(),
+            cmd.get_current_dir().map(|d| norm(d.as_os_str())),
+        )
+    }
+
+    fn tool() -> String {
+        format!("{TOOL_DIR}/tool.exe")
+    }
+
+    #[test]
+    fn extra_args_are_appended_as_separate_arguments_without_templates() {
+        let item = launch_fixture(&tool(), &["--flag"], None);
+        let (program, args, _) = spawned(&item, &["a b", "c"], &Default::default());
+        assert_eq!(program, tool());
+        assert_eq!(args, ["--flag", "a b", "c"]);
+    }
+
+    #[test]
+    fn args_template_consumes_extra_args() {
+        let item = launch_fixture(&tool(), &["--q={{ args }}"], None);
+        let (_, args, _) = spawned(&item, &["x", "y"], &Default::default());
+        assert_eq!(args, ["--q=x y"]);
+    }
+
+    #[test]
+    fn control_block_and_indexing_consume_extra_args() {
+        let item = launch_fixture(
+            &tool(),
+            &["{% if args %}--fixed{% endif %}", "{{ args_list[0] }}"],
+            None,
+        );
+        let (_, args, _) = spawned(&item, &["x", "y"], &Default::default());
+        assert_eq!(args, ["--fixed", "x"]);
+        // Without extra args the block is false at launch; an out-of-range index is an
+        // undefined value in Tera 2 (an error unless `| default(...)` is used), so that
+        // template is kept verbatim.
+        let (_, args, _) = spawned(&item, &[], &Default::default());
+        assert_eq!(args, ["", "{{ args_list[0] }}"]);
+    }
+
+    #[test]
+    fn path_template_consumes_extra_args_and_keeps_item_args() {
+        let item = launch_fixture(&format!("{TOOL_DIR}/{{{{ args }}}}.exe"), &["--flag"], None);
+        let (program, args, _) = spawned(&item, &["other"], &Default::default());
+        assert_eq!(program, format!("{TOOL_DIR}/other.exe"));
+        assert_eq!(args, ["--flag"]);
+    }
+
+    #[test]
+    fn workdir_template_does_not_consume_extra_args() {
+        let mut vars = std::collections::HashMap::new();
+        vars.insert("dir".to_string(), "C:/base".to_string());
+        let item = launch_fixture(&tool(), &["--flag"], Some("{{ vars.dir }}/w"));
+        let (_, args, workdir) = spawned(&item, &["x"], &vars);
+        assert_eq!(args, ["--flag", "x"]);
+        assert_eq!(workdir.as_deref(), Some("C:/base/w"));
+    }
+
+    #[test]
+    fn literal_args_words_do_not_consume_extra_args() {
+        let mut vars = std::collections::HashMap::new();
+        vars.insert("args".to_string(), "A".to_string());
+        let item = launch_fixture(
+            &tool(),
+            &["args", "--args={{ vars.args }}", "{{ \"args\" }}"],
+            None,
+        );
+        let (_, args, _) = spawned(&item, &["x"], &vars);
+        assert_eq!(args, ["args", "--args=A", "args", "x"]);
+    }
+
+    #[test]
+    fn file_variables_resolve_without_consuming_extra_args() {
+        let mut item = launch_fixture(&tool(), &["{{ file_path }}"], Some("{{ file_dir }}"));
+        item.source_file = Some("C:/docs/report.xlsx".to_string());
+        let (_, args, workdir) = spawned(&item, &["x"], &Default::default());
+        assert_eq!(args, ["C:/docs/report.xlsx", "x"]);
+        assert_eq!(workdir.as_deref(), Some("C:/docs"));
+    }
+
+    #[test]
+    fn unrenderable_templates_stay_verbatim_and_append_extra_args() {
+        // Tera 2 has no `urlencode` filter and Go-style templates are not Tera syntax.
+        let item = launch_fixture(&tool(), &["{{ args | urlencode }}", "{{.Names}}"], None);
+        let (_, args, _) = spawned(&item, &["x"], &Default::default());
+        assert_eq!(args, ["{{ args | urlencode }}", "{{.Names}}", "x"]);
+    }
+
+    #[test]
+    fn history_path_template_reuses_original_input() {
+        for path in [
+            "https://example.com/{{ args_list[0] }}".to_string(),
+            format!("{TOOL_DIR}/{{% if args %}}tool{{% else %}}tool{{% endif %}}.exe"),
+        ] {
+            let mut app = app_entry("test", &path);
+            app.args = strings(&["--flag", "{{ args }}"]);
+            app.workdir = Some("{{ args }}".into());
+            let item = launch_item_from_entry(&app);
+            let mut config = Config {
+                apps: vec![app],
+                ..Default::default()
+            };
+            let extra = strings(&["{{os}}"]);
+            let (prepared, path_consumes_args) = resolved_item(&item, &extra, &config.vars);
+            assert!(path_consumes_args);
+            assert_eq!(prepared.args, ["--flag", "{{os}}"]);
+            let history = crate::history::History {
+                entries: vec![crate::history::HistoryEntry {
+                    key: item.name.clone(),
+                    args: Some(extra),
+                    launch: Some(crate::history::HistoryLaunch {
+                        args: prepared.args.clone(),
+                        workdir: prepared.workdir.clone(),
+                    }),
+                    count: 1,
+                    last_used: 1,
+                }],
+                ..Default::default()
+            };
+            let history = serde_json::from_str(&serde_json::to_string(&history).unwrap()).unwrap();
+            let items = history_items_from(&config, &history);
+            let (replayed, _) = resolved_item(&items[0], &[], &config.vars);
+            assert_eq!(replayed.path, prepared.path);
+            assert_eq!(replayed.args, prepared.args);
+            assert_eq!(replayed.workdir, prepared.workdir);
+            if path.starts_with("https:") {
+                assert_eq!(replayed.path, "https://example.com/{{os}}");
+                config.apps[0].path = "https://example.org/{{ args_list[0] }}".into();
+                let items = history_items_from(&config, &history);
+                let (replayed, _) = resolved_item(&items[0], &[], &config.vars);
+                assert_eq!(replayed.path, "https://example.org/{{os}}");
+                assert_eq!(replayed.args, prepared.args);
+            } else {
+                for (override_args, override_workdir) in
+                    [(true, true), (true, false), (false, true)]
+                {
+                    let mut item = items[0].clone();
+                    let ov = make_override(
+                        "",
+                        Some("exe"),
+                        None,
+                        override_args.then(|| vec!["{{ file_ext }}", "{{ args }}"]),
+                        override_workdir.then_some("{{ file_dir }}"),
+                    );
+                    apply_overrides(&mut item, &[ov]);
+                    // The item crosses the frontend boundary before launch.
+                    let item =
+                        serde_json::from_str(&serde_json::to_string(&item).unwrap()).unwrap();
+                    let (replayed, _) = resolved_item(&item, &[], &config.vars);
+                    assert_eq!(replayed.path, prepared.path);
+                    if override_args {
+                        assert_eq!(replayed.args, ["exe", "{{os}}"]);
+                    } else {
+                        assert_eq!(replayed.args, prepared.args);
+                    }
+                    if override_workdir {
+                        assert_eq!(replayed.workdir.as_deref(), Some(TOOL_DIR));
+                    } else {
+                        assert_eq!(replayed.workdir, prepared.workdir);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn url_path_template_uses_configured_args_without_extra_input() {
+        let item = launch_fixture("https://example.com/{{ args }}", &["default"], None);
+        let vars = Default::default();
+        assert_eq!(
+            resolve_launch(&item, &[], &vars).path,
+            "https://example.com/default"
+        );
+        assert_eq!(
+            resolve_launch(&item, &strings(&["query"]), &vars).path,
+            "https://example.com/query"
+        );
+    }
+
+    #[test]
+    fn launch_forwards_extra_args_to_a_real_child_process() {
+        let dir = tempfile::tempdir().unwrap();
+        #[cfg(windows)]
+        let script = {
+            let script = dir.path().join("capture.ps1");
+            std::fs::write(
+                &script,
+                r#"$dest = $args[0]
+[IO.File]::WriteAllLines("$dest.tmp", [string[]](@((Get-Location).Path) + $args[1..($args.Length-1)]))
+[IO.File]::Move("$dest.tmp", $dest)"#,
+            )
+            .unwrap();
+            script
+        };
+        #[cfg(unix)]
+        let script = {
+            let script = dir.path().join("capture.sh");
+            std::fs::write(
+                &script,
+                "dest=$1; shift; { pwd; printf '%s\\n' \"$@\"; } > \"$dest.tmp\"; mv \"$dest.tmp\" \"$dest\"",
+            )
+            .unwrap();
+            script
+        };
+
+        for (i, (template, expected)) in [
+            ("{{ vars.args }}", vec!["fixed", "two words", "tail"]),
+            (
+                "{{ 'args' }}{# args_list #}",
+                vec!["args", "two words", "tail"],
+            ),
+            ("{{ args_list[0] }}", vec!["two words"]),
+            ("{% if args %}present{% endif %}", vec!["present"]),
+            ("{{ vars.runtime }}", vec!["two words tail"]),
+            ("{{ file_name }}", vec!["source.txt", "two words", "tail"]),
+            ("{{ args }} {{ vars.args }}", vec!["two words tail fixed"]),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let output = dir.path().join(format!("out-{i}"));
+            #[cfg(windows)]
+            let mut entry = app_entry("capture", &script.to_string_lossy());
+            #[cfg(unix)]
+            let mut entry = app_entry("capture", "/bin/sh");
+            #[cfg(unix)]
+            entry.args.push(script.to_string_lossy().into_owned());
+            entry.args.push(output.to_string_lossy().into_owned());
+            entry.args.push(template.to_string());
+            entry.workdir = Some("{{ file_dir }}".into());
+            let config = Config {
+                vars: std::collections::HashMap::from([
+                    ("args".to_string(), "fixed".to_string()),
+                    ("runtime".to_string(), "{{ args }}".to_string()),
+                ]),
+                apps: vec![entry],
+                ..base_config()
+            };
+            std::fs::write(
+                dir.path().join("config.toml"),
+                toml::to_string(&config).unwrap(),
+            )
+            .unwrap();
+            let (config, warnings) = crate::config::load_config_from_dir(dir.path());
+            assert!(warnings.is_empty(), "{warnings:?}");
+            let mut item = launch_item_from_entry(&config.apps[0]);
+            item.source_file = Some(dir.path().join("source.txt").to_string_lossy().into_owned());
+            launch_with_extra(&item, strings(&["two words", "tail"]), &config.vars).unwrap();
+
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !output.exists() && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            let captured = std::fs::read_to_string(output).unwrap();
+            let mut lines = captured.lines();
+            assert_eq!(
+                std::fs::canonicalize(lines.next().unwrap()).unwrap(),
+                std::fs::canonicalize(dir.path()).unwrap()
+            );
+            assert_eq!(lines.collect::<Vec<_>>(), expected, "{template}");
+        }
     }
 
     // --- history_lookup_key ---
@@ -1480,6 +1901,7 @@ mod tests {
             completion_command: None,
             completion_search_mode: None,
             history_key: history_key.map(String::from),
+            history_input: None,
             source_file: None,
         }
     }

@@ -29,10 +29,10 @@ toml = "1.0"
 toml_edit = "0.25"
 dirs-next = "2"
 nucleo-matcher = "0.3"
-tera = { version = "1", default-features = false, features = ["builtins"] }
 rustmigemo = { git = "https://github.com/yukimemi/rustmigemo", rev = "36a17c4f3e945fdfd7ffc421468f4f90bc50251e" }
 regex = "1"
 parking_lot = "0.12"
+teravars = { version = "0.9.0", default-features = false, features = ["merge"] }
 
 
 [target.'cfg(windows)'.dependencies]
@@ -108,6 +108,4 @@ tokio = { version = "1", features = ["process", "io-util", "time", "sync"] }
 
 [dev-dependencies]
 tempfile = "3"
-# Exact release used by the configuration migration compatibility probes.
-teravars = { version = "=0.8.0", default-features = false, features = ["merge"] }
 

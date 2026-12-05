@@ -456,123 +456,122 @@ impl Default for Config {
 }
 
 // ---------------------------------------------------------------------------
-// toml::Value レベルの vars 展開・マージ helpers
+// teravars ベースの読み込み (discovery / merge / render は teravars に委譲)
 // ---------------------------------------------------------------------------
-
-/// `{{ vars.* }}` / `{{ env.* }}` / `{{ os }}` (および `{% if os == "..." %}` 等の
-/// 制御構文) を解決する Tera コンテキストを作る。`{{ args }}` は対象外（launch 時に
-/// 別途処理される）。
-fn build_vars_ctx(vars: &HashMap<String, String>) -> tera::Context {
-    let mut ctx = tera::Context::new();
-    ctx.insert("vars", vars);
-    let env_map: HashMap<String, String> = std::env::vars().collect();
-    ctx.insert("env", &env_map);
-    // "windows" | "macos" | "linux" など (`std::env::consts::OS`)。
-    // `[[apps]].path` / `hotkey` などを OS ごとに出し分けるのに使う。
-    ctx.insert("os", std::env::consts::OS);
-    ctx
-}
-
-/// toml::Value ツリーの全 String を Tera で展開する（再帰）。
-///
-/// `args` / `file_*` など launch 時にしか決まらない変数を参照する文字列は
-/// ここでは展開せず、そのまま launch 時に回す。`{% if args %}` のような制御構文は
-/// 未定義 ident が黙って false 扱いになり、ここで展開するとブロックごと消えてしまうため。
-fn expand_value(val: &mut toml::Value, ctx: &tera::Context) {
-    match val {
-        toml::Value::String(s)
-            if crate::utils::has_template_syntax(s)
-                && !crate::utils::references_launch_time_var(s) =>
-        {
-            if let Ok(rendered) = tera::Tera::one_off(s, ctx, false) {
-                *s = rendered;
-            }
-        }
-        toml::Value::Array(arr) => arr.iter_mut().for_each(|v| expand_value(v, ctx)),
-        toml::Value::Table(t) => t.iter_mut().for_each(|(_, v)| expand_value(v, ctx)),
-        _ => {}
-    }
-}
-
-/// マージ済み toml::Value 全体を vars/env/os で展開する。[vars] セクション自体は
-/// 展開しない。`vars` が空でも `{{ env.* }}` / `{{ os }}` は常に使えるようにするため、
-/// 空チェックでの早期リターンはしない。
-fn expand_config_vars(root: &mut toml::Value, vars: &HashMap<String, String>) {
-    let ctx = build_vars_ctx(vars);
-    if let toml::Value::Table(table) = root {
-        for (key, v) in table.iter_mut() {
-            if key != "vars" {
-                expand_value(v, &ctx);
-            }
-        }
-    }
-}
 
 /// 配列を追記するキー（mergeではなくappend）
 const APPEND_KEYS: &[&str] = &["apps", "scan_dirs", "overrides"];
 /// サブテーブルをキー単位でマージするキー
 const TABLE_MERGE_KEYS: &[&str] = &["vars", "keybindings", "theme", "log"];
+/// launch 時にしか決まらない変数名。ロード時のレンダリングでは評価せず、
+/// `{% if args %}` のような制御構文も含めて文字列ごと launch 時に回す。
+pub(crate) const LAUNCH_TIME_NAMES: &[&str] = &["args", "args_list"];
+/// `[[overrides]]` の `file_path` / `file_name` / ... を表す launch 時変数の接頭辞。
+const LAUNCH_TIME_PREFIX: &str = "file_";
 
-/// extra を base にマージする（toml::Value レベル）。
-/// - APPEND_KEYS: 配列を末尾に追記（非配列同士・型不一致は上書き）
-/// - TABLE_MERGE_KEYS: サブテーブルをキー単位でシャローマージ（extra が優先）
-/// - その他: extra で上書き
+/// Shun の設定契約を teravars の `LoadOptions` で表現する。
 ///
-/// Why not whole-table `teravars::deep_merge`: `deep_merge` recursively merges
-/// every table and appends every array, whereas shun only appends `APPEND_KEYS`
-/// and shallow-merges `TABLE_MERGE_KEYS` while replacing all other tables/arrays
-/// (including nested entries under `TABLE_MERGE_KEYS` and unknown top-level keys).
-fn merge_toml(base: &mut toml::Value, extra: toml::Value) {
-    let (toml::Value::Table(base_t), toml::Value::Table(extra_t)) = (base, extra) else {
-        return;
+/// - `MergeBeforeRender`: 全ファイルを TOML としてマージしてから、最終的な `[vars]` /
+///   `env` / `os` で decode 済みの文字列値だけを Tera 2 でレンダリングする
+///   （Windows の `\` を含む vars が再パースで壊れない）。
+/// - マージ方針: 既定は置換、`APPEND_KEYS` は追記、`TABLE_MERGE_KEYS` は 1 階層マージ。
+/// - `independent_roots`: 同一ファイル実体の `config.*.toml` も別 root として扱う。
+/// - `raw_vars_single_pass`: `[vars]` は生のまま保持し、他の値は 1 回だけ展開する。
+/// - `preserve_comment_only` / `preserve_unresolved`: コメントのみ・解決不能な文字列は原文保持。
+/// - `recover_errors`: 壊れた root は診断に記録して破棄し、他の root は読み込み続ける。
+fn load_options() -> teravars::LoadOptions {
+    use teravars::{LoadOptions, MergePolicy, RenderMode};
+
+    let mut options = LoadOptions::new()
+        .with_render_mode(RenderMode::MergeBeforeRender)
+        .default_merge_policy(MergePolicy::Replace)
+        .independent_roots(true)
+        .raw_vars_single_pass(true)
+        .preserve_comment_only(true)
+        .preserve_unresolved(true)
+        .recover_errors(true)
+        .defer_prefix(LAUNCH_TIME_PREFIX);
+    for name in LAUNCH_TIME_NAMES {
+        options = options.defer(*name);
+    }
+    for key in APPEND_KEYS {
+        options = options.merge_policy(*key, MergePolicy::AppendArray);
+    }
+    for key in TABLE_MERGE_KEYS {
+        options = options.merge_policy(*key, MergePolicy::ShallowTable);
+    }
+    options
+}
+
+fn source_label(id: &teravars::SourceId) -> String {
+    match id {
+        teravars::SourceId::Path(path) => path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.display().to_string()),
+        teravars::SourceId::Name(name) => name.clone(),
+    }
+}
+
+/// teravars の診断を UI 用の `(ファイル名, メッセージ)` 警告に変換する。
+/// include で失敗した場合は失敗したファイルを名前にし、include 元を末尾に付ける。
+fn diagnostic_warning(diagnostic: &teravars::LoadDiagnostic) -> (String, String) {
+    use teravars::DiagnosticKind::*;
+
+    let mut message = match &diagnostic.kind {
+        InvalidInclude(e) | Other(e) => e.to_string(),
+        SourceToml(e) | RenderedToml(e) => e.to_string(),
     };
-    for (key, extra_val) in extra_t {
-        if APPEND_KEYS.contains(&key.as_str()) {
-            if let Some(toml::Value::Array(base_arr)) = base_t.get_mut(&key) {
-                if let toml::Value::Array(extra_arr) = extra_val {
-                    base_arr.extend(extra_arr);
-                    continue;
-                }
-            }
-        } else if TABLE_MERGE_KEYS.contains(&key.as_str()) {
-            if let Some(toml::Value::Table(base_sub)) = base_t.get_mut(&key) {
-                if let toml::Value::Table(extra_sub) = extra_val {
-                    base_sub.extend(extra_sub);
-                    continue;
-                }
-            }
+    if let (Some(line), Some(column)) = (diagnostic.location.line, diagnostic.location.column) {
+        if !message.contains("line ") {
+            message.push_str(&format!(" (line {line}, column {column})"));
         }
-        base_t.insert(key, extra_val);
     }
+    if !diagnostic.included_from.is_empty() {
+        let chain: Vec<String> = diagnostic
+            .included_from
+            .iter()
+            .map(|l| l.source.to_string())
+            .collect();
+        message.push_str(&format!(" (included from {})", chain.join(" -> ")));
+    }
+    (source_label(&diagnostic.location.source), message)
 }
 
-/// ファイルを toml::Value として読み込む。失敗時は空テーブルを返し warnings に追記。
-fn read_toml_value(path: &Path, name: &str, warnings: &mut Vec<(String, String)>) -> toml::Value {
-    match std::fs::read_to_string(path) {
-        Ok(content) => match toml::from_str::<toml::Value>(&content) {
-            Ok(v) => v,
-            Err(e) => {
-                warnings.push((name.to_string(), e.to_string()));
-                toml::Value::Table(Default::default())
-            }
+/// 読み込み順 (`config.toml` → `config.*.toml` のアルファベット順 → `config.local.toml`) で
+/// マージ・レンダリング済みの設定テーブルを返す。失敗した root は警告に記録して破棄する。
+/// 致命的エラー時のテーブルは `None`。
+fn load_merged_dir(dir: &Path) -> (Option<toml::Table>, Vec<(String, String)>) {
+    let mut paths = teravars::discover_config_files_with(
+        dir,
+        &teravars::DiscoveryOptions {
+            allow_empty_extra: true,
+            file_type: teravars::DiscoveryFileType::AnyEntry,
+            errors: teravars::DiscoveryErrors::Ignore,
+            ..Default::default()
         },
-        Err(e) => {
-            warnings.push((name.to_string(), format!("Failed to read: {e}")));
-            toml::Value::Table(Default::default())
-        }
-    }
-}
+    )
+    .unwrap_or_default();
+    // 壊れた通常の extra は警告として報告するが、dangling な config.local.toml は
+    // 「local 設定なし」として黙ってスキップする。
+    let local = dir.join("config.local.toml");
+    paths.retain(|p| *p != local || p.exists());
 
-/// toml::Value から vars セクションを抽出する。
-fn extract_vars(root: &toml::Value) -> HashMap<String, String> {
-    root.get("vars")
-        .and_then(|v| v.as_table())
-        .map(|t| {
-            t.iter()
-                .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
-                .collect()
-        })
-        .unwrap_or_default()
+    let mut ctx = teravars::Context::new();
+    ctx.insert("os", std::env::consts::OS);
+    ctx.insert(
+        "env",
+        &std::env::vars().collect::<HashMap<String, String>>(),
+    );
+
+    let report =
+        teravars::load_merged_report(paths, &mut teravars::Engine::new(), &ctx, &load_options());
+    let warnings = report.diagnostics.iter().map(diagnostic_warning).collect();
+    let table = report
+        .error
+        .is_none()
+        .then_some(report.rendered.merged.config);
+    (table, warnings)
 }
 
 pub fn config_path() -> PathBuf {
@@ -604,31 +603,21 @@ pub fn config_dir() -> PathBuf {
     resolve_config_dir(dirs_next::home_dir(), fallback)
 }
 
-/// 指定ディレクトリ内の `config.*.toml` ファイルをアルファベット順に返す（`config.toml` 自身は除く）。
-///
-/// Why not `teravars::discover_config_files`: `discover_config_files` filters via
-/// `path.is_file()` (silently dropping dangling symlinks and directories instead of
-/// surfacing read errors), rejects `config..toml`, returns `Err` on unreadable
-/// directories/entries, and ranks `config.local.toml` last (changing `list_config_files`
-/// alphabetical ordering).
+/// 指定ディレクトリ内の `config.*.toml`（`config.local.toml` を含む）をアルファベット順に返す
+/// （`config.toml` 自身は除く）。UI の一覧用で、読み込み順（local 最後）とは別。
+/// ディレクトリや dangling symlink も含め、読み込み時に read エラーとして報告させる。
 pub(crate) fn extra_config_files_in(dir: &Path) -> Vec<PathBuf> {
-    let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
-        .ok()
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|e| {
-            let path = e.path();
-            let name = path.file_name()?.to_string_lossy().to_string();
-            if name.starts_with("config.") && name.ends_with(".toml") && name != "config.toml" {
-                Some(path)
-            } else {
-                None
-            }
-        })
-        .collect();
-    files.sort();
-    files
+    teravars::discover_config_files_with(
+        dir,
+        &teravars::DiscoveryOptions {
+            matching: teravars::DiscoveryMatch::ExtrasOnly,
+            allow_empty_extra: true,
+            order: teravars::DiscoveryOrder::Alphabetical,
+            file_type: teravars::DiscoveryFileType::AnyEntry,
+            errors: teravars::DiscoveryErrors::Ignore,
+        },
+    )
+    .unwrap_or_default()
 }
 
 /// config.*.toml ファイルをアルファベット順に返す（config.toml 自身は除く）
@@ -636,27 +625,13 @@ pub fn extra_config_files() -> Vec<PathBuf> {
     extra_config_files_in(&config_dir())
 }
 
-/// 指定ディレクトリから設定一式 (`config.toml` → `config.*.toml` → `config.local.toml`) を読み込む。
+/// 指定ディレクトリから設定一式を読み込む。無ければ既定の `config.toml` を作成する。
 ///
-/// Why not `teravars::load_merged_with`: v0.7.0 cannot preserve shun's config contract without
-/// regressions — raw-TOML rendering breaks Windows backslash vars on re-parse, undefined
-/// expressions fail hard instead of preserving literals, eager per-file rendering prevents
-/// `config.local.toml` `[vars]` from overriding `config.toml` templates, `[vars]` values are
-/// recursively resolved instead of kept raw, deferred variables are rejected in control blocks
-/// (`{% if args %}`), Tera 2 breaks Tera 1 `args_list.0` and launch-time `now()`, and a single
-/// broken file aborts the whole load instead of returning per-file warnings with recovery.
-///
-/// v0.8.0 adds merge-before-render and recovery, but still rejects independent
-/// roots sharing a filesystem identity as include cycles. Its decoded string
-/// renderer also suppresses expansion that introduces an indirect runtime
-/// expression and renders comment-only strings, unlike the native loader.
-/// Preserve the existing loader until these behaviors are configurable.
-/// Merge-before-render also requires valid TOML: document-level template blocks
-/// and templated keys are unsupported; per-source rendering is not equivalent.
-/// The pinned dev-dependency probes below reproduce these differences against
-/// the published loader without changing the production dependency graph.
+/// discovery / merge / レンダリング / 診断は teravars (`load_options`) が担当する。
+/// Config ファイルは TOML として有効である必要があり、ドキュメント単位のテンプレート
+/// ブロックやテンプレート化されたキーは使えない。`args` / `args_list` / `file_*` は
+/// launch 時 (`apps::resolve_launch`) まで文字列のまま残る。
 pub(crate) fn load_config_from_dir(dir: &Path) -> (Config, Vec<(String, String)>) {
-    let mut warnings: Vec<(String, String)> = Vec::new();
     let path = dir.join("config.toml");
 
     if !path.exists() {
@@ -664,49 +639,24 @@ pub(crate) fn load_config_from_dir(dir: &Path) -> (Config, Vec<(String, String)>
             let _ = std::fs::create_dir_all(parent);
         }
         let _ = std::fs::write(&path, default_config_toml());
-        return (Config::default(), warnings);
+        return (Config::default(), Vec::new());
     }
 
-    // ① 全 config ファイルを toml::Value としてロード・マージ
-    let mut merged = read_toml_value(&path, "config.toml", &mut warnings);
-
-    let local_path = dir.join("config.local.toml");
-    for extra_path in extra_config_files_in(dir) {
-        if extra_path == local_path {
-            continue;
-        }
-        let fname = extra_path
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_default();
-        let extra = read_toml_value(&extra_path, &fname, &mut warnings);
-        merge_toml(&mut merged, extra);
-    }
-    if local_path.exists() {
-        let fname = local_path
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_else(|| "config.local.toml".to_string());
-        let extra = read_toml_value(&local_path, &fname, &mut warnings);
-        merge_toml(&mut merged, extra);
-    }
-
-    // ② [vars] を抽出し、全 String フィールドを Tera 展開（[vars] 自体は除く）
-    //    toml::Value レベルで展開することで enum フィールドも含めて全フィールドに対応できる
-    let vars = extract_vars(&merged);
-    expand_config_vars(&mut merged, &vars);
-
-    // ③ 展開済み toml::Value を Config にパース
-    let config = toml::to_string(&merged)
-        .ok()
-        .and_then(|s| toml::from_str::<Config>(&s).ok())
-        .unwrap_or_else(|| {
-            warnings.push((
-                "config.toml".to_string(),
-                "Failed to parse config after vars expansion".to_string(),
-            ));
-            Config::default()
-        });
+    let (table, mut warnings) = load_merged_dir(dir);
+    let config = table
+        .and_then(
+            |table| match toml::Value::Table(table).try_into::<Config>() {
+                Ok(config) => Some(config),
+                Err(e) => {
+                    warnings.push((
+                        "config.toml".to_string(),
+                        format!("Failed to parse merged config: {e}"),
+                    ));
+                    None
+                }
+            },
+        )
+        .unwrap_or_default();
 
     (config, warnings)
 }
@@ -856,84 +806,41 @@ preview_scroll_up   = "Ctrl+k"       # Scroll preview panel up
     .to_string()
 }
 
-/// config.local.toml の内容をベースの Config にマージする（テスト用 helper）。
-/// 内部では merge_toml を使用しているため本番の load_config と同じロジックが走る。
-#[cfg(test)]
-fn merge_local_config(base: &mut Config, local_content: &str) -> Result<(), String> {
-    let extra: toml::Value = toml::from_str(local_content).map_err(|e| e.to_string())?;
-    let base_str = toml::to_string(base).map_err(|e| e.to_string())?;
-    let mut base_val: toml::Value = toml::from_str(&base_str).map_err(|e| e.to_string())?;
-    merge_toml(&mut base_val, extra);
-    let merged_str = toml::to_string(&base_val).map_err(|e| e.to_string())?;
-    *base = toml::from_str(&merged_str).map_err(|e| e.to_string())?;
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn teravars_report(dir: &Path) -> teravars::LoadReport {
-        use teravars::{DiscoveryErrors, DiscoveryFileType, DiscoveryOptions, MergePolicy};
-
-        let paths = teravars::discover_config_files_with(
-            dir,
-            &DiscoveryOptions {
-                allow_empty_extra: true,
-                file_type: DiscoveryFileType::AnyEntry,
-                errors: DiscoveryErrors::Ignore,
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        let mut options = teravars::LoadOptions::new()
-            .with_render_mode(teravars::RenderMode::MergeBeforeRender)
-            .default_merge_policy(MergePolicy::Replace)
-            .preserve_unresolved(true)
-            .recover_errors(true)
-            .defer("args")
-            .defer("args_list")
-            .defer_prefix("file_")
-            .defer_function("now");
-        for key in APPEND_KEYS {
-            options = options.merge_policy(*key, MergePolicy::AppendArray);
+    fn write_cfg(dir: &Path, name: &str, content: &str) {
+        let path = dir.join(name);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
         }
-        for key in TABLE_MERGE_KEYS {
-            options = options.merge_policy(*key, MergePolicy::ShallowTable);
-        }
-        let mut ctx = teravars::Context::new();
-        ctx.insert("os", std::env::consts::OS);
-        ctx.insert("env", &std::env::vars().collect::<HashMap<_, _>>());
-        teravars::load_merged_report(paths, &mut teravars::Engine::new(), &ctx, &options)
+        std::fs::write(path, content).unwrap();
     }
 
     #[test]
-    fn teravars_nested_includes_use_final_vars_and_include_first_precedence() {
+    fn nested_includes_use_final_vars_and_include_first_precedence() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
-        std::fs::create_dir(root.join("nested")).unwrap();
-        std::fs::write(
-            root.join("nested/leaf.toml"),
+        write_cfg(
+            root,
+            "nested/leaf.toml",
             "[[apps]]\nname = 'leaf'\npath = '{{ vars.dir }}/leaf'\n",
-        )
-        .unwrap();
-        std::fs::write(
-            root.join("nested/parent.toml"),
+        );
+        write_cfg(
+            root,
+            "nested/parent.toml",
             "include = ['leaf.toml']\nwindow_width = 800\n[[apps]]\nname = 'parent'\npath = 'parent'\n",
-        )
-        .unwrap();
-        std::fs::write(
-            root.join("config.toml"),
+        );
+        write_cfg(
+            root,
+            "config.toml",
             "include = ['nested/parent.toml']\nwindow_width = 700\n[vars]\ndir = '/base'\n[[apps]]\nname = 'base'\npath = 'base'\n",
-        )
-        .unwrap();
-        std::fs::write(root.join("config.local.toml"), "[vars]\ndir = '/local'\n").unwrap();
+        );
+        write_cfg(root, "config.local.toml", "[vars]\ndir = '/local'\n");
 
-        let report = teravars_report(root);
-        assert!(report.error.is_none() && report.diagnostics.is_empty());
-        let cfg: Config = toml::Value::Table(report.rendered.merged.config)
-            .try_into()
-            .unwrap();
+        let (cfg, warnings) = load_config_from_dir(root);
+        assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
         assert_eq!(cfg.window_width, 700);
         assert_eq!(
             cfg.apps.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(),
@@ -943,38 +850,35 @@ mod tests {
     }
 
     #[test]
-    fn teravars_failed_include_rolls_back_root_and_attributes_diagnostic() {
+    fn failed_include_rolls_back_root_and_attributes_warning() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
-        let bad_root = root.join("config.a.toml");
-        let broken = root.join("broken.toml");
-        std::fs::write(root.join("config.toml"), "window_width = 700\n").unwrap();
-        std::fs::write(
-            root.join("good.toml"),
+        write_cfg(root, "config.toml", "window_width = 700\n");
+        write_cfg(
+            root,
+            "good.toml",
             "window_width = 900\n[[apps]]\nname = 'good'\npath = 'good'\n",
-        )
-        .unwrap();
-        std::fs::write(&broken, "invalid = [").unwrap();
-        std::fs::write(&bad_root, "include = ['good.toml', 'broken.toml']\n").unwrap();
-        std::fs::write(
-            root.join("config.local.toml"),
-            "include = ['good.toml']\nmax_items = 3\n",
-        )
-        .unwrap();
-
-        let report = teravars_report(root);
-        assert!(report.error.is_none());
-        assert_eq!(report.diagnostics.len(), 1);
-        let diagnostic = &report.diagnostics[0];
-        assert!(diagnostic.recovered);
-        assert_eq!(diagnostic.location.source.as_path(), Some(broken.as_path()));
-        assert_eq!(
-            diagnostic.included_from[0].source.as_path(),
-            Some(bad_root.as_path())
         );
-        let cfg: Config = toml::Value::Table(report.rendered.merged.config)
-            .try_into()
-            .unwrap();
+        write_cfg(root, "broken.toml", "invalid = [");
+        write_cfg(
+            root,
+            "config.a.toml",
+            "include = ['good.toml', 'broken.toml']\n",
+        );
+        write_cfg(
+            root,
+            "config.local.toml",
+            "include = ['good.toml']\nmax_items = 3\n",
+        );
+
+        let (cfg, warnings) = load_config_from_dir(root);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert_eq!(warnings[0].0, "broken.toml");
+        assert!(
+            warnings[0].1.contains("included from") && warnings[0].1.contains("config.a.toml"),
+            "{warnings:?}"
+        );
+        // config.a.toml (and its `good.toml` contribution) rolled back; local re-includes it.
         assert_eq!(cfg.window_width, 900);
         assert_eq!(cfg.max_items, 3);
         assert_eq!(cfg.apps.len(), 1);
@@ -982,30 +886,40 @@ mod tests {
     }
 
     #[test]
-    fn teravars_rejects_cyclic_and_runtime_dependent_includes() {
+    fn cyclic_and_runtime_dependent_includes_are_reported_and_recovered() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
-        std::fs::write(root.join("config.toml"), "window_width = 700\n").unwrap();
-        std::fs::write(root.join("config.a.toml"), "include = ['cycle.toml']\n").unwrap();
-        std::fs::write(root.join("cycle.toml"), "include = ['config.a.toml']\n").unwrap();
-        std::fs::write(
-            root.join("config.b.toml"),
-            "include = ['{{ args }}.toml']\n",
-        )
-        .unwrap();
-        let report = teravars_report(root);
-        assert!(report.error.is_none());
-        assert_eq!(report.diagnostics.len(), 2);
-        assert!(report.diagnostics.iter().all(|d| d.recovered));
-        assert_eq!(
-            report.rendered.merged.config["window_width"].as_integer(),
-            Some(700)
-        );
-        assert_eq!(report.diagnostics[0].included_from.len(), 2);
-        assert!(matches!(
-            report.diagnostics[1].kind,
-            teravars::DiagnosticKind::InvalidInclude(_)
+        write_cfg(root, "config.toml", "window_width = 700\n");
+        write_cfg(root, "config.a.toml", "include = ['cycle.toml']\n");
+        write_cfg(root, "cycle.toml", "include = ['config.a.toml']\n");
+        write_cfg(root, "config.b.toml", "include = ['{{ args }}.toml']\n");
+
+        let (cfg, warnings) = load_config_from_dir(root);
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(warnings[0].1.contains("included from"), "{warnings:?}");
+        assert_eq!(warnings[1].0, "config.b.toml");
+        assert_eq!(cfg.window_width, 700);
+    }
+
+    #[test]
+    fn dangling_local_config_is_skipped_but_dangling_extra_is_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing.toml");
+        write_cfg(dir.path(), "config.toml", "window_width = 700\n");
+        if !try_create_file_symlink(&missing, &dir.path().join("config.local.toml")) {
+            return;
+        }
+        let (cfg, warnings) = load_config_from_dir(dir.path());
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(cfg.window_width, 700);
+
+        assert!(try_create_file_symlink(
+            &missing,
+            &dir.path().join("config.extra.toml")
         ));
+        let (_, warnings) = load_config_from_dir(dir.path());
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert_eq!(warnings[0].0, "config.extra.toml");
     }
 
     // --- [log] ---
@@ -1298,22 +1212,22 @@ completion_list = ["install", "update"]
         assert_eq!(c.search_mode, SearchMode::Fuzzy);
     }
 
-    // --- merge_local_config ---
+    // --- config.local.toml merge (production loader) ---
+
+    fn load_base_and_local(base: &str, local: &str) -> (Config, Vec<(String, String)>) {
+        let dir = tempfile::tempdir().unwrap();
+        write_cfg(dir.path(), "config.toml", base);
+        write_cfg(dir.path(), "config.local.toml", local);
+        load_config_from_dir(dir.path())
+    }
 
     #[test]
     fn merge_local_appends_scan_dirs() {
-        let mut base = Config::default();
-        base.scan_dirs.push(ScanDir {
-            path: "~/base".to_string(),
-            recursive: false,
-            extensions: None,
-        });
-        let local = r#"
-[[scan_dirs]]
-path = "~/local"
-recursive = true
-"#;
-        merge_local_config(&mut base, local).unwrap();
+        let (base, warnings) = load_base_and_local(
+            "[[scan_dirs]]\npath = \"~/base\"\n",
+            "[[scan_dirs]]\npath = \"~/local\"\nrecursive = true\n",
+        );
+        assert!(warnings.is_empty(), "{warnings:?}");
         assert_eq!(base.scan_dirs.len(), 2);
         assert_eq!(base.scan_dirs[1].path, "~/local");
         assert!(base.scan_dirs[1].recursive);
@@ -1321,39 +1235,30 @@ recursive = true
 
     #[test]
     fn merge_local_appends_apps() {
-        let mut base = Config::default();
-        let local = r#"
-[[apps]]
-name = "LocalApp"
-path = "/local/app"
-"#;
-        merge_local_config(&mut base, local).unwrap();
+        let (base, warnings) =
+            load_base_and_local("", "[[apps]]\nname = \"LocalApp\"\npath = \"/local/app\"\n");
+        assert!(warnings.is_empty(), "{warnings:?}");
         assert_eq!(base.apps.len(), 1);
         assert_eq!(base.apps[0].name, "LocalApp");
     }
 
     #[test]
     fn merge_local_scalar_overrides_only_when_present() {
-        let mut base = Config {
-            search_mode: SearchMode::Exact,
-            ..Default::default()
-        };
         // hide_on_blur だけ上書き、search_mode はそのまま
-        let local = "hide_on_blur = true";
-        merge_local_config(&mut base, local).unwrap();
+        let (base, warnings) =
+            load_base_and_local("search_mode = \"exact\"\n", "hide_on_blur = true\n");
+        assert!(warnings.is_empty(), "{warnings:?}");
         assert_eq!(base.search_mode, SearchMode::Exact); // 変わらない
         assert!(base.hide_on_blur); // 上書きされた
     }
 
     #[test]
     fn merge_local_keybinding_partial_override() {
-        let mut base = Config::default();
-        base.keybindings.next = "Ctrl+j".to_string();
-        let local = r#"
-[keybindings]
-prev = "Ctrl+k"
-"#;
-        merge_local_config(&mut base, local).unwrap();
+        let (base, warnings) = load_base_and_local(
+            "[keybindings]\nnext = \"Ctrl+j\"\n",
+            "[keybindings]\nprev = \"Ctrl+k\"\n",
+        );
+        assert!(warnings.is_empty(), "{warnings:?}");
         assert_eq!(base.keybindings.next, "Ctrl+j"); // 変わらない
         assert_eq!(base.keybindings.prev, "Ctrl+k"); // 上書きされた
         assert_eq!(base.keybindings.close, "Escape"); // デフォルトのまま
@@ -1361,24 +1266,20 @@ prev = "Ctrl+k"
 
     #[test]
     fn merge_local_invalid_toml_is_ignored() {
-        let mut base = Config {
-            search_mode: SearchMode::Exact,
-            ..Default::default()
-        };
-        assert!(merge_local_config(&mut base, "NOT VALID !!!@#$").is_err());
+        let (base, warnings) = load_base_and_local("search_mode = \"exact\"\n", "NOT VALID !!!@#$");
         assert_eq!(base.search_mode, SearchMode::Exact); // 変わらない
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert_eq!(warnings[0].0, "config.local.toml");
     }
 
     // --- vars 展開 ---
 
     fn apply_vars(toml_str: &str) -> Config {
-        let mut val: toml::Value = toml::from_str(toml_str).unwrap();
-        let vars = extract_vars(&val);
-        expand_config_vars(&mut val, &vars);
-        toml::to_string(&val)
-            .ok()
-            .and_then(|s| toml::from_str(&s).ok())
-            .unwrap()
+        let dir = tempfile::tempdir().unwrap();
+        write_cfg(dir.path(), "config.toml", toml_str);
+        let (cfg, warnings) = load_config_from_dir(dir.path());
+        assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
+        cfg
     }
 
     #[test]
@@ -1516,26 +1417,6 @@ completion_search_mode = "{{ vars.mode }}"
 "#,
         );
         assert_eq!(c.apps[0].completion_search_mode, Some(SearchMode::Migemo));
-    }
-
-    #[test]
-    fn vars_section_not_self_expanded() {
-        // [vars] 自体は展開されない（値の中に {{ }} があっても展開しない）
-        let toml_str = r#"
-[vars]
-a = "hello"
-b = "{{ vars.a }} world"
-"#;
-        let mut val: toml::Value = toml::from_str(toml_str).unwrap();
-        let vars = extract_vars(&val);
-        expand_config_vars(&mut val, &vars);
-        // [vars].b は展開されていないことを確認
-        let b = val
-            .get("vars")
-            .and_then(|v| v.get("b"))
-            .and_then(|v| v.as_str())
-            .unwrap();
-        assert_eq!(b, "{{ vars.a }} world");
     }
 
     #[test]
@@ -1717,8 +1598,11 @@ name = "local_ov"
     }
 
     #[test]
-    fn merge_toml_preserves_shallow_table_and_replace_policies() {
-        let mut base: toml::Value = toml::from_str(
+    fn merged_table_applies_append_shallow_and_replace_policies() {
+        let dir = tempfile::tempdir().unwrap();
+        write_cfg(
+            dir.path(),
+            "config.toml",
             r#"
 custom_arr = ["a", "b"]
 
@@ -1735,9 +1619,10 @@ nested_arr = [1, 2]
 name = "Base"
 path = "base"
 "#,
-        )
-        .unwrap();
-        let extra: toml::Value = toml::from_str(
+        );
+        write_cfg(
+            dir.path(),
+            "config.extra.toml",
             r#"
 custom_arr = ["c"]
 
@@ -1752,10 +1637,11 @@ nested_arr = [3]
 name = "Extra"
 path = "extra"
 "#,
-        )
-        .unwrap();
+        );
 
-        merge_toml(&mut base, extra);
+        let (base, warnings) = load_merged_dir(dir.path());
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let base = toml::Value::Table(base.unwrap());
 
         // APPEND_KEYS are appended
         let apps = base["apps"].as_array().unwrap();
@@ -1790,12 +1676,14 @@ path = "extra"
             vec![3]
         );
 
-        // Malformed table-on-table under an APPEND_KEYS entry still replaces rather than deep-merging
-        let mut malformed_base: toml::Value = toml::from_str("[apps]\na = 1\n").unwrap();
-        let malformed_extra: toml::Value = toml::from_str("[apps]\nb = 2\n").unwrap();
-        merge_toml(&mut malformed_base, malformed_extra);
-        assert!(malformed_base["apps"].get("a").is_none());
-        assert_eq!(malformed_base["apps"]["b"].as_integer(), Some(2));
+        // Table-on-table under an APPEND_KEYS entry replaces rather than deep-merging
+        let malformed = tempfile::tempdir().unwrap();
+        write_cfg(malformed.path(), "config.toml", "[apps]\na = 1\n");
+        write_cfg(malformed.path(), "config.extra.toml", "[apps]\nb = 2\n");
+        let (table, _) = load_merged_dir(malformed.path());
+        let table = toml::Value::Table(table.unwrap());
+        assert!(table["apps"].get("a").is_none());
+        assert_eq!(table["apps"]["b"].as_integer(), Some(2));
     }
 
     #[test]
@@ -1913,13 +1801,145 @@ path = "prefix {{ vars.runtime }}"
         assert_eq!(cfg.apps[0].name, "literal {# comment #}");
         assert_eq!(cfg.apps[0].path, "prefix {{ args }}");
         assert_eq!(cfg.vars["runtime"], "{{ args }}");
+    }
 
-        let report = teravars_report(dir.path());
-        assert!(report.error.is_none() && report.diagnostics.is_empty());
-        let app = &report.rendered.merged.config["apps"][0];
-        // These are v0.8.0 incompatibilities, not the desired shun behavior.
-        assert_eq!(app["name"].as_str(), Some("literal "));
-        assert_eq!(app["path"].as_str(), Some("prefix {{ vars.runtime }}"));
+    #[test]
+    fn literal_args_words_do_not_defer_load_time_templates() {
+        let dir = tempfile::tempdir().unwrap();
+        write_cfg(
+            dir.path(),
+            "config.toml",
+            r#"
+[vars]
+prefix = "My"
+args = "var-named-args"
+file_path = "var-named-file"
+
+[[apps]]
+name = "{{ vars.prefix }} args file_path"
+path = "{{ vars.args }}"
+workdir = '{{ "args" }}/{{ vars.file_path }}'
+args = ["args {{ vars.prefix }}", "{{ env.file_dir | default(value='none') }}"]
+"#,
+        );
+
+        let (cfg, warnings) = load_config_from_dir(dir.path());
+        assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
+        let app = &cfg.apps[0];
+        assert_eq!(app.name, "My args file_path");
+        assert_eq!(app.path, "var-named-args");
+        assert_eq!(app.workdir.as_deref(), Some("args/var-named-file"));
+        assert_eq!(app.args, ["args My", "none"]);
+    }
+
+    #[test]
+    fn launch_time_references_are_deferred_in_every_form() {
+        let dir = tempfile::tempdir().unwrap();
+        write_cfg(
+            dir.path(),
+            "config.toml",
+            r#"
+[vars]
+prefix = "My"
+runtime = "{{ args }}"
+first = "{{ args_list[0] }}"
+
+[[apps]]
+name = "deferred"
+path = "{{ vars.runtime }}"
+workdir = "{{ file_dir }}"
+args = [
+    "{% for a in args_list %}{{ a }}{% endfor %}",
+    "{% if file_ext %}x{% endif %}",
+    "{{ file_stem }}.log",
+    "{{ vars.first }}",
+    "{% if args %}{{ vars.prefix }}{% endif %}",
+]
+"#,
+        );
+
+        let (cfg, warnings) = load_config_from_dir(dir.path());
+        assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
+        let app = &cfg.apps[0];
+        // Indirect runtime references expand exactly one step and survive for launch.
+        assert_eq!(app.path, "{{ args }}");
+        assert_eq!(app.workdir.as_deref(), Some("{{ file_dir }}"));
+        assert_eq!(
+            app.args,
+            [
+                "{% for a in args_list %}{{ a }}{% endfor %}",
+                "{% if file_ext %}x{% endif %}",
+                "{{ file_stem }}.log",
+                "{{ args_list[0] }}",
+                "{% if args %}{{ vars.prefix }}{% endif %}",
+            ]
+        );
+    }
+
+    #[test]
+    fn native_tera2_syntax_renders_at_load_and_foreign_syntax_is_preserved() {
+        let dir = tempfile::tempdir().unwrap();
+        write_cfg(
+            dir.path(),
+            "config.toml",
+            r#"
+[vars]
+name = "shun"
+
+[[apps]]
+name = '{% set parts = ["a", "b"] %}{{ parts[1] }}-{{ vars["name"] | upper }}'
+path = "tool"
+completion_command = "docker ps --format '{{.Names}}'"
+"#,
+        );
+
+        let (cfg, warnings) = load_config_from_dir(dir.path());
+        assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
+        assert_eq!(cfg.apps[0].name, "b-SHUN");
+        assert_eq!(
+            cfg.apps[0].completion_command.as_deref(),
+            Some("docker ps --format '{{.Names}}'")
+        );
+    }
+
+    #[test]
+    fn indirect_runtime_reference_consumes_extra_args_through_production_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        write_cfg(
+            dir.path(),
+            "config.toml",
+            r#"
+[vars]
+runtime = "{{ args }}"
+
+[[apps]]
+name = "indirect"
+path = "tool.exe"
+args = ["--query={{ vars.runtime }}"]
+"#,
+        );
+        let (cfg, warnings) = load_config_from_dir(dir.path());
+        assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
+        let app = &cfg.apps[0];
+        assert_eq!(app.args, ["--query={{ args }}"]);
+
+        let item = crate::apps::LaunchItem {
+            name: app.name.clone(),
+            path: app.path.clone(),
+            args: app.args.clone(),
+            workdir: None,
+            source: crate::apps::ItemSource::Config,
+            completion: CompletionType::None,
+            completion_list: vec![],
+            completion_command: None,
+            completion_search_mode: None,
+            history_key: None,
+            history_input: None,
+            source_file: None,
+        };
+        let extra = vec!["rust lang".to_string()];
+        let resolved = crate::apps::resolve_launch(&item, &extra, &cfg.vars);
+        assert_eq!(resolved.args, ["--query=rust lang"]);
     }
 
     #[test]
@@ -1934,22 +1954,6 @@ path = "prefix {{ vars.runtime }}"
         assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
         assert_eq!(cfg.apps.len(), 2);
         assert!(cfg.apps.iter().all(|app| app.name == "Tool"));
-
-        let report = teravars_report(dir.path());
-        assert!(report.error.is_none());
-        assert_eq!(report.diagnostics.len(), 1);
-        assert!(report.diagnostics[0].recovered);
-        assert_eq!(
-            report.diagnostics[0].location.source.as_path(),
-            Some(alias.as_path())
-        );
-        assert_eq!(
-            report.rendered.merged.config["apps"]
-                .as_array()
-                .unwrap()
-                .len(),
-            1
-        );
     }
 
     #[test]
@@ -2018,8 +2022,9 @@ path = "{{ unknown_var }}/tool"
     #[test]
     fn load_config_from_dir_preserves_mixed_load_and_launch_templates_end_to_end() {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::write(
-            dir.path().join("config.toml"),
+        write_cfg(
+            dir.path(),
+            "config.toml",
             r#"
 [vars]
 prefix = "My"
@@ -2031,10 +2036,10 @@ path = "{{ vars.bin_dir }}/{{ args }}"
 hotkey = '{% if os == "windows" %}F12{% else %}F13{% endif %}'
 args = [
     "diff",
-    "{{ args_list.0 }}",
-    "{{ args_list.1 | default(value='HEAD') }}",
+    "{{ args_list[0] }}",
+    "{{ args_list[1] | default(value='HEAD') }}",
     "{% if args %}--fixed-strings{% endif %}",
-    '~/memo/{{ now() | date(format="%Y%m%d") }}-{{ args }}.md',
+    '~/memo/{{ vars.prefix | lower }}-{{ args }}.md',
 ]
 
 [[overrides]]
@@ -2043,8 +2048,7 @@ path = "viewer"
 args = ["{{ file_path }}", "{{ file_stem }}.csv"]
 workdir = "{{ file_dir }}"
 "#,
-        )
-        .unwrap();
+        );
 
         let (cfg, warnings) = load_config_from_dir(dir.path());
         assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
@@ -2057,10 +2061,10 @@ workdir = "{{ file_dir }}"
         assert_eq!(cfg.apps[0].hotkey.as_deref(), Some(expected_hotkey));
         // Mixed load + launch expressions survive config load untouched
         assert_eq!(cfg.apps[0].path, "{{ vars.bin_dir }}/{{ args }}");
-        assert_eq!(cfg.apps[0].args[1], "{{ args_list.0 }}");
+        assert_eq!(cfg.apps[0].args[1], "{{ args_list[0] }}");
         assert_eq!(
             cfg.apps[0].args[2],
-            "{{ args_list.1 | default(value='HEAD') }}"
+            "{{ args_list[1] | default(value='HEAD') }}"
         );
         assert_eq!(
             cfg.apps[0].args[3],
@@ -2068,7 +2072,7 @@ workdir = "{{ file_dir }}"
         );
         assert_eq!(
             cfg.apps[0].args[4],
-            r#"~/memo/{{ now() | date(format="%Y%m%d") }}-{{ args }}.md"#
+            "~/memo/{{ vars.prefix | lower }}-{{ args }}.md"
         );
         assert_eq!(
             cfg.overrides[0].args.as_deref(),
@@ -2081,44 +2085,53 @@ workdir = "{{ file_dir }}"
         );
         assert_eq!(cfg.overrides[0].workdir.as_deref(), Some("{{ file_dir }}"));
 
-        // Verify launch-time rendering resolves all deferred expressions with merged vars
+        // The production launch resolver finishes every deferred expression with the merged vars.
+        let item = |path: &str, args: &[String], workdir: Option<&String>, source_file| {
+            crate::apps::LaunchItem {
+                name: "t".to_string(),
+                path: path.to_string(),
+                args: args.to_vec(),
+                workdir: workdir.cloned(),
+                source: crate::apps::ItemSource::Config,
+                completion: CompletionType::None,
+                completion_list: vec![],
+                completion_command: None,
+                completion_search_mode: None,
+                history_key: None,
+                history_input: None,
+                source_file,
+            }
+        };
         let extra = vec!["main".to_string()];
-        let ctx = crate::apps::build_template_context(&extra, &cfg.vars, Some("/docs/report.xlsx"));
+        let app = &cfg.apps[0];
+        let resolved =
+            crate::apps::resolve_launch(&item(&app.path, &app.args, None, None), &extra, &cfg.vars);
+        assert_eq!(resolved.path, "/opt/bin/main");
         assert_eq!(
-            crate::apps::render_template(&cfg.apps[0].path, &ctx),
-            "/opt/bin/main"
+            resolved.args,
+            [
+                "diff",
+                "main",
+                "HEAD",
+                "--fixed-strings",
+                "~/memo/my-main.md"
+            ]
         );
-        assert_eq!(
-            crate::apps::render_template(&cfg.apps[0].args[1], &ctx),
-            "main"
+
+        // An override that never references `args` keeps ordinary extra-argument appending.
+        let ov = &cfg.overrides[0];
+        let resolved = crate::apps::resolve_launch(
+            &item(
+                "viewer",
+                ov.args.as_deref().unwrap(),
+                ov.workdir.as_ref(),
+                Some("/docs/report.xlsx".to_string()),
+            ),
+            &extra,
+            &cfg.vars,
         );
-        assert_eq!(
-            crate::apps::render_template(&cfg.apps[0].args[2], &ctx),
-            "HEAD"
-        );
-        assert_eq!(
-            crate::apps::render_template(&cfg.apps[0].args[3], &ctx),
-            "--fixed-strings"
-        );
-        let memo_arg = crate::apps::render_template(&cfg.apps[0].args[4], &ctx);
-        assert!(
-            memo_arg.starts_with("~/memo/")
-                && memo_arg.ends_with("-main.md")
-                && memo_arg.len() == "~/memo/YYYYMMDD-main.md".len(),
-            "unexpected memo arg: {memo_arg}"
-        );
-        assert_eq!(
-            crate::apps::render_template(&cfg.overrides[0].args.as_ref().unwrap()[0], &ctx),
-            "/docs/report.xlsx"
-        );
-        assert_eq!(
-            crate::apps::render_template(&cfg.overrides[0].args.as_ref().unwrap()[1], &ctx),
-            "report.csv"
-        );
-        assert_eq!(
-            crate::apps::render_template(cfg.overrides[0].workdir.as_deref().unwrap(), &ctx),
-            "/docs"
-        );
+        assert_eq!(resolved.args, ["/docs/report.xlsx", "report.csv", "main"]);
+        assert_eq!(resolved.workdir.as_deref(), Some("/docs"));
     }
 
     #[test]

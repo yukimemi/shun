@@ -319,23 +319,25 @@ fn launch_item(
         (vars, max)
     };
 
+    let (prepared, path_consumes_args) = apps::resolved_item(&item, &extra, &vars);
+
     // history 記録
     if !extra.is_empty() && item.history_key.is_none() {
         // args ありで新規実行: combined key のみ記録（base は last_args だけ更新）
         // base も同時に record すると同じ秒になり recent_first の tiebreaker で base が勝ってしまうため
-        // item.args にテンプレートが含まれる場合は展開した結果を記録する
-        let history_args: Vec<String> = if item.args.iter().any(|a| utils::has_template_syntax(a)) {
-            let ctx = apps::build_template_context(&extra, &vars, item.source_file.as_deref());
-            item.args
-                .iter()
-                .map(|a| apps::render_template(a, &ctx))
-                .collect()
+        // Path templates need their original input for history replay.
+        let history_args = if path_consumes_args {
+            &extra
         } else {
-            item.args.iter().chain(extra.iter()).cloned().collect()
+            &prepared.args
         };
         // Config アイテムは name をキーに記録する（同じ exe を使う別エントリと区別するため）
         let record_key = item.history_lookup_key();
-        history::record_args(record_key, &history_args, history_max_items);
+        let launch = path_consumes_args.then(|| history::HistoryLaunch {
+            args: prepared.args.clone(),
+            workdir: prepared.workdir.clone(),
+        });
+        history::record_args(record_key, history_args, launch, history_max_items);
     } else {
         // args なし or History アイテムの再実行: そのままのキーで記録
         // Config アイテムは name をキーにする（同じ exe を共有する別アプリを区別するため）
@@ -346,23 +348,10 @@ fn launch_item(
     // 起動後にキャッシュを更新（次回表示時に history items が反映される）
     refresh_cache_bg(Arc::clone(state.inner()));
 
-    // extra_args があればテンプレートを展開してから path を確定
-    // History アイテムは extra が空でも item.args にすでに引数が入っているので使う
-    let template_args = if !extra.is_empty() {
-        extra.clone()
-    } else {
-        item.args.clone()
-    };
-    let path = if utils::has_template_syntax(&item.path) {
-        let ctx = apps::build_template_context(&template_args, &vars, item.source_file.as_deref());
-        apps::render_template(&item.path, &ctx)
-    } else {
-        item.path.clone()
-    };
-
-    if apps::is_url(&path) {
+    let path = &prepared.path;
+    if apps::is_url(path) {
         // The Rust opener API uses OS handlers directly; URL scopes only apply to IPC calls.
-        crate::opener::open_url(&path)
+        crate::opener::open_url(path)
     } else if matches!(item.source, apps::ItemSource::Path) && extra.is_empty() {
         // args なし → OS 関連付けで開く（フォルダ、ドキュメント等）
         let expanded = utils::expand_path(path.trim_end_matches('/'));
@@ -383,7 +372,7 @@ fn launch_item(
         let expanded = expanded.replace('/', "\\");
         crate::opener::open_path(expanded)
     } else {
-        apps::launch_with_extra(&item, extra, &vars)
+        apps::launch(&prepared)
     }
 }
 
