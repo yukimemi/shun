@@ -1276,18 +1276,15 @@ async fn install_update_portable(app: &tauri::AppHandle) -> Result<(), String> {
     let cursor = std::io::Cursor::new(buf);
     let mut archive = zip::ZipArchive::new(cursor).map_err(|e| e.to_string())?;
 
-    let exe_index = (0..archive.len())
-        .find(|&i| {
-            archive
-                .by_index(i)
-                .map(|f| f.name().ends_with("shun.exe"))
-                .unwrap_or(false)
-        })
-        .ok_or("shun.exe not found in zip")?;
+    // The portable release has a single top-level shun.exe. Extract only
+    // that regular file to our fixed destination, never an archive path.
+    let mut zip_file = archive.by_name("shun.exe").map_err(|e| e.to_string())?;
+    if !zip_file.is_file() {
+        return Err("shun.exe is not a regular file".to_string());
+    }
 
     let new_exe_path = exe_dir.join("shun_update.exe");
     {
-        let mut zip_file = archive.by_index(exe_index).map_err(|e| e.to_string())?;
         let mut out = std::fs::File::create(&new_exe_path).map_err(|e| e.to_string())?;
         std::io::copy(&mut zip_file, &mut out).map_err(|e| e.to_string())?;
     }
