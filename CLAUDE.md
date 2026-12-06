@@ -183,7 +183,7 @@ Add per-repo extras (e.g. `cargo fetch`, `npm install`) by extending
 ### Keybindings
 - Defined in `config::Keybindings` with serde defaults
 - Serialized to frontend via `get_config` command on mount
-- Matched in frontend using `matchKey(e, binding)` from `$lib/utils.js`
+- Matched in frontend using `matchKey(e, binding)` from `#lib/utils.js`
 - Format: `"Ctrl+n"`, `"Alt+Space"`, `"Shift+Enter"`, `"Escape"`
 
 ### Per-app hotkeys

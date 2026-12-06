@@ -6,15 +6,15 @@
   import { getVersion } from "@tauri-apps/api/app";
   import { debug, info } from "@tauri-apps/plugin-log";
   import { onMount, onDestroy, tick } from "svelte";
-  import { firstSepIdx, isPathQuery, isUrlQuery, isImeKeydown, matchKey, fuzzyMatch, shouldBypassTemplate, getEffectiveSearchMode, nextSearchMode, makePathItem, makeUrlItem, makeWarningItem, canHaveArgs, validateKeybindings, normalizeConfigFileName, completionMatches } from "$lib/utils.js";
-  import { highlight, shikiTheme } from "$lib/highlight.js";
-  import SearchModeIcon from "$lib/SearchModeIcon.svelte";
-  import SortOrderIcon from "$lib/SortOrderIcon.svelte";
-  import PreviewPanel from "$lib/PreviewPanel.svelte";
-  import HelpPanel from "$lib/HelpPanel.svelte";
-  import SearchResults from "$lib/SearchResults.svelte";
-  import CompletionList from "$lib/CompletionList.svelte";
-  import { THEME_PRESETS, applyThemeCssVars } from "$lib/themes.js";
+  import { firstSepIdx, isPathQuery, isUrlQuery, isImeKeydown, matchKey, fuzzyMatch, shouldBypassTemplate, getEffectiveSearchMode, nextSearchMode, makePathItem, makeUrlItem, makeWarningItem, canHaveArgs, validateKeybindings, normalizeConfigFileName, completionMatches } from "#lib/utils.js";
+  import { highlight, shikiTheme } from "#lib/highlight.js";
+  import SearchModeIcon from "#lib/SearchModeIcon.svelte";
+  import SortOrderIcon from "#lib/SortOrderIcon.svelte";
+  import PreviewPanel from "#lib/PreviewPanel.svelte";
+  import HelpPanel from "#lib/HelpPanel.svelte";
+  import SearchResults from "#lib/SearchResults.svelte";
+  import CompletionList from "#lib/CompletionList.svelte";
+  import { THEME_PRESETS, applyThemeCssVars } from "#lib/themes.js";
 
   // migemo インスタンス（lazy load）
   let migemoInstance = $state(null);
@@ -33,7 +33,7 @@
 
   const win = getCurrentWindow();
 
-  // keybindings (config から取得、デフォルトはハードコード値) ※matchKey は $lib/utils.js
+  // keybindings (config から取得、デフォルトはハードコード値) ※matchKey は #lib/utils.js
   let keybindings = $state({
     launch:            "Ctrl+Space",
     next:              "Ctrl+n",

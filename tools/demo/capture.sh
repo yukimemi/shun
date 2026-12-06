@@ -105,7 +105,9 @@ verify_screen() {
                 # but sparse page OCR misses it and mistakes the input caret for
                 # letters. Require each expected string in its own UI region.
                 local input candidate preview=''
-                input=$(read_region "$screenshot" '180:36:30:69' eng 7)
+                # Bookworm's Tesseract 5.3 reads the visible "giji" as "gi"
+                # in scene-08 without contrast normalization.
+                input=$(read_region "$screenshot" '180:36:30:69' eng 7 'format=gray,format=rgb24,normalize')
                 candidate=$(read_region "$screenshot" '120:32:30:120' jpn 7)
                 matched=false
                 if [[ "$input" == giji && "$candidate" == 議事録 ]]; then

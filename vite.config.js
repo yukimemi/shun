@@ -1,12 +1,14 @@
 import { defineConfig } from "vite";
 import { sveltekit } from "@sveltejs/kit/vite";
+import adapter from "@sveltejs/adapter-static";
 
 // @ts-expect-error process is a nodejs global
 const host = process.env.TAURI_DEV_HOST;
 
 // https://vite.dev/config/
 export default defineConfig(async () => ({
-  plugins: [sveltekit()],
+  // Tauri has no Node.js server; build a static SPA with an index fallback.
+  plugins: [sveltekit({ adapter: adapter({ fallback: "index.html" }) })],
 
   // Vite options tailored for Tauri development and only applied in `tauri dev` or `tauri build`
   //
