@@ -1,5 +1,5 @@
 <script>
-  import { canHaveArgs } from "$lib/utils.js";
+  import { canHaveArgs } from "#lib/utils.js";
 
   let {
     filtered,
