@@ -278,26 +278,30 @@ pub(crate) enum LaunchPlan {
     /// Spawn this command (program, arguments and working directory are final).
     Spawn(std::process::Command),
     /// Hand the file to its OS association.
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     OpenAssociated(String),
 }
 
 pub fn launch(item: &LaunchItem) -> Result<(), String> {
-    match launch_plan(item) {
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    let mut cmd = match launch_plan(item) {
         LaunchPlan::OpenAssociated(path) => {
-            tauri_plugin_opener::open_path(&path, None::<&str>).map_err(|e| e.to_string())
+            return tauri_plugin_opener::open_path(&path, None::<&str>).map_err(|e| e.to_string());
         }
-        LaunchPlan::Spawn(mut cmd) => {
-            let delegated_to_open = cmd.get_program() == "open";
-            let child = cmd.spawn().map_err(|e| e.to_string())?;
-            // `open` 経由の起動は、spawn した pid が `open` 自体（すぐ終了する）でアプリ本体ではない
-            // ため記録しない — 記録すると macOS の activate_after_launch が決して現れない pid を
-            // 待ち続けてしまう。`open` はそれ自体がアプリを前面化するので、後段の特定は不要。
-            if !delegated_to_open {
-                record_launched_pid(&item.name, child.id());
-            }
-            Ok(())
-        }
+        LaunchPlan::Spawn(cmd) => cmd,
+    };
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    let LaunchPlan::Spawn(mut cmd) = launch_plan(item);
+
+    let delegated_to_open = cmd.get_program() == "open";
+    let child = cmd.spawn().map_err(|e| e.to_string())?;
+    // `open` 経由の起動は、spawn した pid が `open` 自体（すぐ終了する）でアプリ本体ではない
+    // ため記録しない — 記録すると macOS の activate_after_launch が決して現れない pid を
+    // 待ち続けてしまう。`open` はそれ自体がアプリを前面化するので、後段の特定は不要。
+    if !delegated_to_open {
+        record_launched_pid(&item.name, child.id());
     }
+    Ok(())
 }
 
 /// `launch` が実行する内容（実行ファイル・引数・作業ディレクトリ）を組み立てる。
@@ -1612,10 +1616,14 @@ mod tests {
         extra: &[&str],
         vars: &std::collections::HashMap<String, String>,
     ) -> (String, Vec<String>, Option<String>) {
-        let LaunchPlan::Spawn(cmd) = launch_plan(&resolved_item(item, &strings(extra), vars).0)
+        let plan = launch_plan(&resolved_item(item, &strings(extra), vars).0);
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
+        let LaunchPlan::Spawn(cmd) = plan
         else {
             panic!("expected a spawned command");
         };
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        let LaunchPlan::Spawn(cmd) = plan;
         let norm = |s: &std::ffi::OsStr| s.to_string_lossy().replace('\\', "/");
         (
             norm(cmd.get_program()),
