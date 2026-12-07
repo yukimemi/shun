@@ -191,24 +191,49 @@ jobs:
         shell: bash
         run: echo "DEMO_DIR=$RUNNER_TEMP/demo-artifacts" >> "$GITHUB_ENV"
 
-      - name: Check artifact metadata of this exact run
+      - name: Check successful recording attempt and download exact artifacts
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           GIF_ID: ${{ needs.record.outputs.gif_artifact_id }}
           REVIEW_ID: ${{ needs.record.outputs.review_artifact_id }}
+          GIF_DIGEST: ${{ needs.record.outputs.gif_artifact_digest }}
+          REVIEW_DIGEST: ${{ needs.record.outputs.review_artifact_digest }}
         run: |
           set -euo pipefail
+          test "$SOURCE_SHA" = "$GITHUB_SHA"
           test -n "$GIF_ID" && test -n "$REVIEW_ID"
           mkdir -p "$DEMO_DIR"
-          gh api "repos/$GH_REPO/actions/artifacts/$GIF_ID" > "$DEMO_DIR/gif-meta.json"
-          gh api "repos/$GH_REPO/actions/artifacts/$REVIEW_ID" > "$DEMO_DIR/review-meta.json"
+          gh api --paginate "repos/$GH_REPO/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs" |
+            jq -se '[.[].jobs[] | select(.name == "record") | .conclusion] == ["success"]'
+          for kind in gif review; do
+            if [ "$kind" = gif ]; then
+              id="$GIF_ID"
+            else
+              id="$REVIEW_ID"
+            fi
+            gh api "repos/$GH_REPO/actions/artifacts/$id" > "$DEMO_DIR/$kind-meta.json"
+            gh api "repos/$GH_REPO/actions/artifacts/$id/zip" > "$DEMO_DIR/$kind.zip"
+          done
+          python3 - <<'PY'
+          import hashlib
+          import os
+          from pathlib import Path
+          from zipfile import ZipFile
 
-      - name: Download the recorded artifacts
-        uses: actions/download-artifact@v5
-        with:
-          artifact-ids: ${{ needs.record.outputs.gif_artifact_id }},${{ needs.record.outputs.review_artifact_id }}
-          path: ${{ runner.temp }}/demo-artifacts/files
+          root = Path(os.environ['DEMO_DIR'])
+          suffix = f"{os.environ['SOURCE_SHA']}-{os.environ['GITHUB_RUN_ATTEMPT']}"
+          for kind, prefix in [('gif', 'shun-demo'), ('review', 'shun-demo-review')]:
+              path = root / f'{kind}.zip'
+              expected = os.environ[f'{kind.upper()}_DIGEST'].removeprefix('sha256:')
+              with path.open('rb') as stream:
+                  if hashlib.file_digest(stream, 'sha256').hexdigest() != expected:
+                      raise ValueError(f'{kind} archive digest mismatch')
+              with ZipFile(path) as archive:
+                  if kind == 'gif' and archive.namelist() != ['shun.gif']:
+                      raise ValueError('Unexpected GIF archive contents')
+                  archive.extractall(root / 'files' / f'{prefix}-{suffix}')
+          PY
 
       - name: Validate recording provenance and evidence
         shell: bash
@@ -244,14 +269,22 @@ jobs:
           main_prov=null
           git cat-file -e "$main_sha:docs/demo/provenance.json" 2>/dev/null &&
             main_prov="$(git show "$main_sha:docs/demo/provenance.json")"
+          published_source="$(jq -r '.source_sha // empty' <<<"$main_prov")"
+          superseded=false
+          if [ -n "$published_source" ]; then
+            git cat-file -e "$published_source^{commit}"
+            if git merge-base --is-ancestor "$SOURCE_SHA" "$published_source"; then
+              superseded=true
+            fi
+          fi
           main_gif="$(git show "$main_sha:docs/demo/shun.gif" | sha256sum | cut -d' ' -f1)"
           jq -n --arg repo "$GITHUB_REPOSITORY" --arg ev "$GITHUB_EVENT_NAME" --arg ref "$GITHUB_REF" \
             --arg src "$SOURCE_SHA" --arg main "$main_sha" --arg changed "$changed" \
             --arg mg "$main_gif" --arg ng "$(sha256sum "$DEMO_DIR/shun.gif" | cut -d' ' -f1)" \
-            --argjson mp "$main_prov" \
+            --argjson mp "$main_prov" --argjson superseded "$superseded" \
             '{repository:$repo,eventName:$ev,ref:$ref,sourceSha:$src,mainSha:$main,
               changedPaths:($changed|split("\n")|map(select(length>0))),
-              mainProvenance:$mp,mainGifSha256:$mg,gifSha256:$ng}' > "$DEMO_DIR/facts.json"
+              mainProvenance:$mp,mainGifSha256:$mg,gifSha256:$ng,sourceAlreadyPublished:$superseded}' > "$DEMO_DIR/facts.json"
           result="$(node tools/demo/publish.mjs decide --facts "$DEMO_DIR/facts.json")"
           echo "$result"
           echo "action=$(jq -r .action <<<"$result")" >> "$GITHUB_OUTPUT"
@@ -320,34 +353,59 @@ jobs:
 
           parents=(-p "$main_sha")
           tip=""
-          remote_branch="$(gitx ls-remote --heads origin "refs/heads/$DEMO_BRANCH")"
-          if [ -n "$remote_branch" ]; then
-            gitx fetch --no-tags origin "+refs/heads/$DEMO_BRANCH:refs/remotes/origin/$DEMO_BRANCH"
-            tip="$(git rev-parse "refs/remotes/origin/$DEMO_BRANCH")"
+          refs() { gitx ls-remote --heads origin refs/heads/main "refs/heads/$DEMO_BRANCH"; }
+          snapshot="$(refs)"
+          test "$(awk '$2 == "refs/heads/main" {print $1}' <<<"$snapshot")" = "$main_sha"
+          remote_tip="$(awk -v ref="refs/heads/$DEMO_BRANCH" '$2 == ref {print $1}' <<<"$snapshot")"
+          if [ -n "$remote_tip" ]; then
+            gitx fetch --no-tags origin "refs/heads/$DEMO_BRANCH"
+            tip="$(git rev-parse FETCH_HEAD)"
+            test "$tip" = "$remote_tip"
             # Everything the branch added on top of main must be on the allowlist.
             base="$(git merge-base "$main_sha" "$tip")"
             git diff --name-only "$base" "$tip" | node tools/demo/publish.mjs check-branch-paths
             parents=(-p "$tip" -p "$main_sha")
           fi
 
-          # No-op churn: the branch already carries exactly this tree.
-          if [ -n "$tip" ] && [ "$(git rev-parse "$tip^{tree}")" = "$TREE" ]; then
-            echo "Publication branch already carries this tree."
+          # Reuse an already-pushed proposal, including after a failed PR creation
+          # followed by a new recording attempt with different run provenance.
+          proposal_source="$SOURCE_SHA"
+          proposal_run="$GITHUB_RUN_ID"
+          reuse=false
+          if [ -n "$tip" ] && git cat-file -e "$tip:docs/demo/provenance.json" 2>/dev/null; then
+            previous="$(git show "$tip:docs/demo/provenance.json")"
+            previous_source="$(jq -r .source_sha <<<"$previous")"
+            if { [ "$previous_source" = "$SOURCE_SHA" ] ||
+                 [ "$(git show "$tip:docs/demo/shun.gif" | sha256sum | cut -d' ' -f1)" = "$(sha256sum "$DEMO_DIR/shun.gif" | cut -d' ' -f1)" ]; } &&
+               [ "$(git diff --name-only "$main_sha" "$tip" | node tools/demo/publish.mjs relevant)" = false ]; then
+              reuse=true
+              proposal_source="$previous_source"
+              proposal_run="$(jq -r .run_id <<<"$previous")"
+            fi
+          fi
+          if [ "$reuse" = true ] || { [ -n "$tip" ] && [ "$(git rev-parse "$tip^{tree}")" = "$TREE" ]; }; then
+            echo "Publication branch already carries this proposal."
+            commit="$tip"
           else
             msg="chore(demo): update native demo GIF from ${SOURCE_SHA:0:7}"
             commit="$(git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
               commit-tree "$TREE" "${parents[@]}" -m "$msg" -m "Recorded by run $GITHUB_RUN_ID from $SOURCE_SHA.")"
             # Plain push: rejected unless it is a fast-forward (no force, no overwrite).
+            test "$(refs)" = "$snapshot"
             gitx push origin "$commit:refs/heads/$DEMO_BRANCH"
           fi
 
           open="$(gh pr list --head "$DEMO_BRANCH" --base main --state open --json number --jq 'length')"
+          # Re-check both refs immediately before opening/updating the PR.
+          current="$(refs)"
+          test "$(awk '$2 == "refs/heads/main" {print $1}' <<<"$current")" = "$main_sha"
+          test "$(awk -v ref="refs/heads/$DEMO_BRANCH" '$2 == ref {print $1}' <<<"$current")" = "$commit"
           title="chore(demo): update native demo GIF"
           body="$(printf '%s\n' \
             "Automatically recorded native launcher demo (isolated Docker recorder, all scenario and OCR checks passed)." \
             "" \
-            "- source commit: $SOURCE_SHA" \
-            "- recording run: https://github.com/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
+            "- source commit: $proposal_source" \
+            "- recording run: https://github.com/$GITHUB_REPOSITORY/actions/runs/$proposal_run" \
             "- details and checksums: docs/demo/provenance.json" \
             "" \
             "Changes only docs/demo/shun.gif, docs/demo/provenance.json and the README provenance note. Review the GIF, then merge under the normal policy; this PR is not auto-merged.")"

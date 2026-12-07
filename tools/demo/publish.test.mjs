@@ -65,6 +65,7 @@ describe('recording validation', () => {
     ['missing scene evidence', () => fixture({ ocrLog: 'scene-01 attempt 1: expected [x]' }), /no OCR evidence for scene-02/],
     ['missing screenshot', () => fixture({ sceneFiles: [] }), /no screenshot/],
     ['failed recorder', () => fixture({ recordLog: 'error' }), /success line/],
+    ['failed scene despite success line', () => fixture({ recordLog: 'Scene missing visible text: x\nGenerated docs/demo/shun.gif' }), /failed scene/],
     ['other provenance', () => fixture({ provenanceText: `source_sha=${'c'.repeat(40)}\nrun_id=7\nrun_attempt=1\nartifact_id=11\nartifact_digest=${'b'.repeat(64)}` }), /provenance source_sha/],
     ['output of a different job', () => {
       const f = fixture();
@@ -116,6 +117,9 @@ describe('publication decision', () => {
   });
   it('skips an already published source revision', () => {
     expect(decide({ ...facts, mainProvenance: { source_sha: SHA } }).reason).toMatch(/already published/);
+  });
+  it('skips an older source even when recording inputs are unchanged', () => {
+    expect(decide({ ...facts, sourceAlreadyPublished: true }).reason).toMatch(/superseded/);
   });
   it('skips byte-identical output', () => {
     expect(decide({ ...facts, mainGifSha256: '2' }).reason).toMatch(/unchanged/);

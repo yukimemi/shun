@@ -177,6 +177,7 @@ export function validateRecording(p) {
   }
   if (p.frameCount < 1) errors.push('no review frames');
   if (!p.recordLog.includes(`Generated ${GIF_PATH}`)) errors.push('record.log lacks the success line');
+  if (p.recordLog.includes('Scene missing visible text:')) errors.push('record.log contains a failed scene');
   if (errors.length) throw new Error(errors.join('\n'));
   return { sha256: actual, ...gif };
 }
@@ -231,7 +232,7 @@ export function decide(f) {
   if (f.sourceSha !== f.mainSha && anyRelevant(f.changedPaths ?? [])) {
     return { action: 'skip', reason: 'stale: main changed relevant files after the recorded commit' };
   }
-  if (f.mainProvenance?.source_sha === f.sourceSha) return { action: 'skip', reason: 'source revision already published' };
+  if (f.sourceAlreadyPublished || f.mainProvenance?.source_sha === f.sourceSha) return { action: 'skip', reason: 'source revision already published or superseded by a published descendant' };
   if (f.mainGifSha256 === f.gifSha256) return { action: 'skip', reason: 'GIF unchanged on main' };
   return { action: 'publish', reason: 'new recording' };
 }
