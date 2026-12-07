@@ -358,9 +358,16 @@ jobs:
           parents=(-p "$main_sha")
           tip=""
           refs() { gitx ls-remote --heads origin refs/heads/main "refs/heads/$DEMO_BRANCH"; }
+          open_proposals() {
+            gh api --paginate --method GET "repos/$GH_REPO/pulls" \
+              -f head="$GITHUB_REPOSITORY_OWNER:$DEMO_BRANCH" -f base=main -f state=open |
+              jq -s --arg repo "$GH_REPO" '[.[][] | select(.head.repo.full_name == $repo) | .number]'
+          }
           snapshot="$(refs)"
           test "$(awk '$2 == "refs/heads/main" {print $1}' <<<"$snapshot")" = "$main_sha"
           remote_tip="$(awk -v ref="refs/heads/$DEMO_BRANCH" '$2 == ref {print $1}' <<<"$snapshot")"
+          previous=""
+          previous_source=""
           if [ -n "$remote_tip" ]; then
             gitx fetch --no-tags origin "refs/heads/$DEMO_BRANCH"
             tip="$(git rev-parse FETCH_HEAD)"
@@ -369,22 +376,25 @@ jobs:
             base="$(git merge-base "$main_sha" "$tip")"
             git diff --name-only "$base" "$tip" | node tools/demo/publish.mjs check-branch-paths
             parents=(-p "$tip" -p "$main_sha")
+            if git cat-file -e "$tip:docs/demo/provenance.json" 2>/dev/null; then
+              previous="$(git show "$tip:docs/demo/provenance.json")"
+              previous_source="$(jq -er .source_sha <<<"$previous")"
+              if ! git merge-base --is-ancestor "$previous_source" "$SOURCE_SHA"; then
+                echo "Proposal is not from an older or equal source; leaving it unchanged."; exit 0
+              fi
+            fi
           fi
 
           if [ "$ACTION" = unchanged ]; then
             # An unchanged recording supersedes an older proposal, not main.
             # Keep its branch for future fast-forward updates.
-            open="$(gh pr list --head "$DEMO_BRANCH" --base main --state open --json number,isCrossRepository --jq '[.[] | select(.isCrossRepository == false) | .number]')"
+            open="$(open_proposals)"
             case "$(jq length <<<"$open")" in
               0) echo "GIF unchanged; no proposal to close."; exit 0 ;;
               1) ;;
               *) echo "::error::Multiple open demo PRs; refusing to continue."; exit 1 ;;
             esac
-            test -n "$tip"
-            previous_source="$(git show "$tip:docs/demo/provenance.json" | jq -er .source_sha)"
-            if ! git merge-base --is-ancestor "$previous_source" "$SOURCE_SHA"; then
-              echo "Proposal is not from an older or equal source; leaving it open."; exit 0
-            fi
+            test -n "$previous_source"
             test "$(refs)" = "$snapshot"
             gh pr close "$(jq -r '.[0]' <<<"$open")" --comment "Superseded by successful recording $GITHUB_RUN_ID from $SOURCE_SHA: the GIF is unchanged on main."
             exit 0
@@ -395,9 +405,7 @@ jobs:
           proposal_source="$SOURCE_SHA"
           proposal_run="$GITHUB_RUN_ID"
           reuse=false
-          if [ -n "$tip" ] && git cat-file -e "$tip:docs/demo/provenance.json" 2>/dev/null; then
-            previous="$(git show "$tip:docs/demo/provenance.json")"
-            previous_source="$(jq -r .source_sha <<<"$previous")"
+          if [ -n "$previous" ]; then
             if { [ "$previous_source" = "$SOURCE_SHA" ] ||
                  [ "$(git show "$tip:docs/demo/shun.gif" | sha256sum | cut -d' ' -f1)" = "$(sha256sum "$DEMO_DIR/shun.gif" | cut -d' ' -f1)" ]; } &&
                [ "$(git diff --name-only "$main_sha" "$tip" | node tools/demo/publish.mjs relevant)" = false ]; then
@@ -418,7 +426,7 @@ jobs:
             gitx push origin "$commit:refs/heads/$DEMO_BRANCH"
           fi
 
-          open="$(gh pr list --head "$DEMO_BRANCH" --base main --state open --json number --jq 'length')"
+          open="$(open_proposals)"
           # Re-check both refs immediately before opening/updating the PR.
           current="$(refs)"
           test "$(awk '$2 == "refs/heads/main" {print $1}' <<<"$current")" = "$main_sha"
@@ -432,8 +440,8 @@ jobs:
             "- details and checksums: docs/demo/provenance.json" \
             "" \
             "Changes only docs/demo/shun.gif, docs/demo/provenance.json and the README provenance note. Review the GIF, then merge under the normal policy; this PR is not auto-merged.")"
-          case "$open" in
+          case "$(jq length <<<"$open")" in
             0) gh pr create --base main --head "$DEMO_BRANCH" --title "$title" --body "$body" ;;
-            1) gh pr edit "$DEMO_BRANCH" --title "$title" --body "$body" ;;
+            1) gh pr edit "$(jq -r '.[0]' <<<"$open")" --title "$title" --body "$body" ;;
             *) echo "::error::Multiple open demo PRs; refusing to continue."; exit 1 ;;
           esac
