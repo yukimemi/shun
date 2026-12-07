@@ -224,7 +224,7 @@ export function updateReadme(text, prov) {
 }
 
 // Decide whether a validated recording should be proposed.
-// Throws for trust violations; returns skip/publish otherwise.
+// Throws for trust violations; otherwise skips, proposes, or retires a proposal.
 export function decide(f) {
   if (f.repository !== REPOSITORY) throw new Error(`untrusted repository ${f.repository}`);
   if (f.eventName !== 'push' && f.eventName !== 'workflow_dispatch') throw new Error(`untrusted event ${f.eventName}`);
@@ -233,7 +233,7 @@ export function decide(f) {
     return { action: 'skip', reason: 'stale: main changed relevant files after the recorded commit' };
   }
   if (f.sourceAlreadyPublished || f.mainProvenance?.source_sha === f.sourceSha) return { action: 'skip', reason: 'source revision already published or superseded by a published descendant' };
-  if (f.mainGifSha256 === f.gifSha256) return { action: 'skip', reason: 'GIF unchanged on main' };
+  if (f.mainGifSha256 === f.gifSha256) return { action: 'unchanged', reason: 'GIF unchanged on main' };
   return { action: 'publish', reason: 'new recording' };
 }
 

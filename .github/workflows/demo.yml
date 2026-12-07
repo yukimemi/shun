@@ -47,6 +47,7 @@ jobs:
     timeout-minutes: 60
     outputs:
       source_sha: ${{ env.SOURCE_SHA }}
+      run_attempt: ${{ steps.provenance.outputs.run_attempt }}
       gif_sha256: ${{ steps.verify.outputs.gif_sha256 }}
       gif_artifact_id: ${{ steps.gif.outputs.artifact-id }}
       gif_artifact_digest: ${{ steps.gif.outputs.artifact-digest }}
@@ -61,6 +62,7 @@ jobs:
           persist-credentials: false
 
       - name: Prepare recording evidence
+        id: provenance
         shell: bash
         run: |
           set -euo pipefail
@@ -73,6 +75,7 @@ jobs:
             echo "run_attempt=$GITHUB_RUN_ATTEMPT"
           } | tee demo-logs/provenance.txt
           test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          echo "run_attempt=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
 
       - uses: actions/setup-node@v7
         with:
@@ -173,6 +176,7 @@ jobs:
       cancel-in-progress: false
     env:
       SOURCE_SHA: ${{ needs.record.outputs.source_sha }}
+      RECORD_ATTEMPT: ${{ needs.record.outputs.run_attempt }}
       DEMO_BRANCH: automation/demo-gif
       GH_REPO: ${{ github.repository }}
     steps:
@@ -204,7 +208,8 @@ jobs:
           test "$SOURCE_SHA" = "$GITHUB_SHA"
           test -n "$GIF_ID" && test -n "$REVIEW_ID"
           mkdir -p "$DEMO_DIR"
-          gh api --paginate "repos/$GH_REPO/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs" |
+          [[ "$RECORD_ATTEMPT" =~ ^[1-9][0-9]*$ ]]
+          gh api --paginate "repos/$GH_REPO/actions/runs/$GITHUB_RUN_ID/attempts/$RECORD_ATTEMPT/jobs" |
             jq -se '[.[].jobs[] | select(.name == "record") | .conclusion] == ["success"]'
           for kind in gif review; do
             if [ "$kind" = gif ]; then
@@ -222,7 +227,7 @@ jobs:
           from zipfile import ZipFile
 
           root = Path(os.environ['DEMO_DIR'])
-          suffix = f"{os.environ['SOURCE_SHA']}-{os.environ['GITHUB_RUN_ATTEMPT']}"
+          suffix = f"{os.environ['SOURCE_SHA']}-{os.environ['RECORD_ATTEMPT']}"
           for kind, prefix in [('gif', 'shun-demo'), ('review', 'shun-demo-review')]:
               path = root / f'{kind}.zip'
               expected = os.environ[f'{kind.upper()}_DIGEST'].removeprefix('sha256:')
@@ -238,7 +243,6 @@ jobs:
       - name: Validate recording provenance and evidence
         shell: bash
         env:
-          RUN_ATTEMPT: ${{ github.run_attempt }}
           GIF_ID: ${{ needs.record.outputs.gif_artifact_id }}
           GIF_DIGEST: ${{ needs.record.outputs.gif_artifact_digest }}
           REVIEW_ID: ${{ needs.record.outputs.review_artifact_id }}
@@ -248,14 +252,14 @@ jobs:
           set -euo pipefail
           files="$DEMO_DIR/files"
           node tools/demo/publish.mjs validate \
-            --gif-dir "$files/shun-demo-$SOURCE_SHA-$RUN_ATTEMPT" \
-            --review-dir "$files/shun-demo-review-$SOURCE_SHA-$RUN_ATTEMPT" \
+            --gif-dir "$files/shun-demo-$SOURCE_SHA-$RECORD_ATTEMPT" \
+            --review-dir "$files/shun-demo-review-$SOURCE_SHA-$RECORD_ATTEMPT" \
             --gif-meta "$DEMO_DIR/gif-meta.json" --review-meta "$DEMO_DIR/review-meta.json" \
-            --source-sha "$SOURCE_SHA" --run-id "$GITHUB_RUN_ID" --run-attempt "$RUN_ATTEMPT" \
+            --source-sha "$SOURCE_SHA" --run-id "$GITHUB_RUN_ID" --run-attempt "$RECORD_ATTEMPT" \
             --gif-id "$GIF_ID" --gif-digest "$GIF_DIGEST" \
             --review-id "$REVIEW_ID" --review-digest "$REVIEW_DIGEST" \
             --gif-sha256 "$GIF_SHA256" --out "$DEMO_DIR/provenance.json"
-          cp "$files/shun-demo-$SOURCE_SHA-$RUN_ATTEMPT/shun.gif" "$DEMO_DIR/shun.gif"
+          cp "$files/shun-demo-$SOURCE_SHA-$RECORD_ATTEMPT/shun.gif" "$DEMO_DIR/shun.gif"
 
       - name: Decide whether to publish
         id: decide
@@ -289,6 +293,7 @@ jobs:
           echo "$result"
           echo "action=$(jq -r .action <<<"$result")" >> "$GITHUB_OUTPUT"
           echo "reason=$(jq -r .reason <<<"$result")" >> "$GITHUB_OUTPUT"
+          echo "base=$main_sha" >> "$GITHUB_OUTPUT"
           {
             echo "### Demo publication"
             echo "- source: \`$SOURCE_SHA\`"
@@ -312,17 +317,16 @@ jobs:
           tree="$(git write-tree)"
           git diff --cached --name-only origin/main | node tools/demo/publish.mjs check-branch-paths
           echo "tree=$tree" >> "$GITHUB_OUTPUT"
-          echo "base=$(git rev-parse origin/main)" >> "$GITHUB_OUTPUT"
 
-      - name: Push the proposal branch and open or update the pull request
-        if: steps.decide.outputs.action == 'publish'
+      - name: Reconcile the publication pull request
+        if: steps.decide.outputs.action != 'skip'
         shell: bash
         env:
           # Exposed only to this step: it fails explicitly when unauthorized.
           AUTOMATION_TOKEN: ${{ secrets.KATA_APPLY_TOKEN }}
           TREE: ${{ steps.tree.outputs.tree }}
-          BASE: ${{ steps.tree.outputs.base }}
-          REASON: ${{ steps.decide.outputs.reason }}
+          BASE: ${{ steps.decide.outputs.base }}
+          ACTION: ${{ steps.decide.outputs.action }}
         run: |
           set -euo pipefail
           if [ -z "$AUTOMATION_TOKEN" ]; then
@@ -365,6 +369,25 @@ jobs:
             base="$(git merge-base "$main_sha" "$tip")"
             git diff --name-only "$base" "$tip" | node tools/demo/publish.mjs check-branch-paths
             parents=(-p "$tip" -p "$main_sha")
+          fi
+
+          if [ "$ACTION" = unchanged ]; then
+            # An unchanged recording supersedes an older proposal, not main.
+            # Keep its branch for future fast-forward updates.
+            open="$(gh pr list --head "$DEMO_BRANCH" --base main --state open --json number,isCrossRepository --jq '[.[] | select(.isCrossRepository == false) | .number]')"
+            case "$(jq length <<<"$open")" in
+              0) echo "GIF unchanged; no proposal to close."; exit 0 ;;
+              1) ;;
+              *) echo "::error::Multiple open demo PRs; refusing to continue."; exit 1 ;;
+            esac
+            test -n "$tip"
+            previous_source="$(git show "$tip:docs/demo/provenance.json" | jq -er .source_sha)"
+            if ! git merge-base --is-ancestor "$previous_source" "$SOURCE_SHA"; then
+              echo "Proposal is not from an older or equal source; leaving it open."; exit 0
+            fi
+            test "$(refs)" = "$snapshot"
+            gh pr close "$(jq -r '.[0]' <<<"$open")" --comment "Superseded by successful recording $GITHUB_RUN_ID from $SOURCE_SHA: the GIF is unchanged on main."
+            exit 0
           fi
 
           # Reuse an already-pushed proposal, including after a failed PR creation

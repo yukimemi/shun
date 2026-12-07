@@ -121,8 +121,12 @@ describe('publication decision', () => {
   it('skips an older source even when recording inputs are unchanged', () => {
     expect(decide({ ...facts, sourceAlreadyPublished: true }).reason).toMatch(/superseded/);
   });
-  it('skips byte-identical output', () => {
-    expect(decide({ ...facts, mainGifSha256: '2' }).reason).toMatch(/unchanged/);
+  it('retires superseded proposals when the output is byte-identical to main', () => {
+    expect(decide({ ...facts, mainGifSha256: '2' }).action).toBe('unchanged');
+  });
+  it('does not retire proposals on the basis of a stale unchanged recording', () => {
+    expect(decide({ ...facts, mainGifSha256: '2', mainSha: 'e'.repeat(40), changedPaths: ['src/routes/+page.svelte'] }).action).toBe('skip');
+    expect(decide({ ...facts, mainGifSha256: '2', sourceAlreadyPublished: true }).action).toBe('skip');
   });
 });
 
