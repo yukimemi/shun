@@ -1,6 +1,26 @@
 name: Record native demo
 
 on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/demo.yml'
+      - 'tools/demo/**'
+      - '!tools/demo/README.md'
+      - 'tools/check-tauri-versions.mjs'
+      - 'src/**'
+      - 'static/**'
+      - 'src-tauri/src/**'
+      - 'src-tauri/capabilities/**'
+      - 'src-tauri/icons/**'
+      - 'src-tauri/build.rs'
+      - 'src-tauri/Cargo.toml'
+      - 'src-tauri/Cargo.lock'
+      - 'src-tauri/tauri.conf.json'
+      - 'package.json'
+      - 'package-lock.json'
+      - 'vite.config.js'
+      - 'jsconfig.json'
   pull_request:
     paths:
       - '.github/workflows/demo.yml'
@@ -16,13 +36,22 @@ permissions:
   contents: read
 
 concurrency:
+  # Pull requests supersede themselves; main recordings are queued, never
+  # cancelled mid-run, so an active publication is not interrupted.
   group: demo-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   record:
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    outputs:
+      source_sha: ${{ env.SOURCE_SHA }}
+      gif_sha256: ${{ steps.verify.outputs.gif_sha256 }}
+      gif_artifact_id: ${{ steps.gif.outputs.artifact-id }}
+      gif_artifact_digest: ${{ steps.gif.outputs.artifact-digest }}
+      review_artifact_id: ${{ steps.review.outputs.artifact-id }}
+      review_artifact_digest: ${{ steps.review.outputs.artifact-digest }}
     env:
       SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
     steps:
@@ -70,6 +99,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends ffmpeg
 
       - name: Verify recording metadata
+        id: verify
         shell: bash
         run: |
           set -euo pipefail
@@ -93,6 +123,7 @@ jobs:
           assert size == int(metadata['format']['size']), metadata
           PY
           sha256sum docs/demo/shun.gif | tee demo-logs/gif.sha256
+          echo "gif_sha256=$(sha256sum docs/demo/shun.gif | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
 
       - name: Upload verified GIF
         id: gif
@@ -121,3 +152,207 @@ jobs:
             demo-review/
           if-no-files-found: warn
           retention-days: 14
+        id: review
+
+  publish:
+    # Trusted main-only publisher. Never runs for pull requests (including
+    # forks) and is the only job that sees the automation token, which is
+    # exposed to the final git/gh steps only, after validation.
+    needs: record
+    if: >-
+      github.event_name != 'pull_request' &&
+      github.repository == 'yukimemi/shun' &&
+      github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
+    concurrency:
+      group: demo-gif-publish
+      cancel-in-progress: false
+    env:
+      SOURCE_SHA: ${{ needs.record.outputs.source_sha }}
+      DEMO_BRANCH: automation/demo-gif
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          package-manager-cache: false
+
+      - name: Choose scratch directory
+        shell: bash
+        run: echo "DEMO_DIR=$RUNNER_TEMP/demo-artifacts" >> "$GITHUB_ENV"
+
+      - name: Check artifact metadata of this exact run
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GIF_ID: ${{ needs.record.outputs.gif_artifact_id }}
+          REVIEW_ID: ${{ needs.record.outputs.review_artifact_id }}
+        run: |
+          set -euo pipefail
+          test -n "$GIF_ID" && test -n "$REVIEW_ID"
+          mkdir -p "$DEMO_DIR"
+          gh api "repos/$GH_REPO/actions/artifacts/$GIF_ID" > "$DEMO_DIR/gif-meta.json"
+          gh api "repos/$GH_REPO/actions/artifacts/$REVIEW_ID" > "$DEMO_DIR/review-meta.json"
+
+      - name: Download the recorded artifacts
+        uses: actions/download-artifact@v5
+        with:
+          artifact-ids: ${{ needs.record.outputs.gif_artifact_id }},${{ needs.record.outputs.review_artifact_id }}
+          path: ${{ runner.temp }}/demo-artifacts/files
+
+      - name: Validate recording provenance and evidence
+        shell: bash
+        env:
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          GIF_ID: ${{ needs.record.outputs.gif_artifact_id }}
+          GIF_DIGEST: ${{ needs.record.outputs.gif_artifact_digest }}
+          REVIEW_ID: ${{ needs.record.outputs.review_artifact_id }}
+          REVIEW_DIGEST: ${{ needs.record.outputs.review_artifact_digest }}
+          GIF_SHA256: ${{ needs.record.outputs.gif_sha256 }}
+        run: |
+          set -euo pipefail
+          files="$DEMO_DIR/files"
+          node tools/demo/publish.mjs validate \
+            --gif-dir "$files/shun-demo-$SOURCE_SHA-$RUN_ATTEMPT" \
+            --review-dir "$files/shun-demo-review-$SOURCE_SHA-$RUN_ATTEMPT" \
+            --gif-meta "$DEMO_DIR/gif-meta.json" --review-meta "$DEMO_DIR/review-meta.json" \
+            --source-sha "$SOURCE_SHA" --run-id "$GITHUB_RUN_ID" --run-attempt "$RUN_ATTEMPT" \
+            --gif-id "$GIF_ID" --gif-digest "$GIF_DIGEST" \
+            --review-id "$REVIEW_ID" --review-digest "$REVIEW_DIGEST" \
+            --gif-sha256 "$GIF_SHA256" --out "$DEMO_DIR/provenance.json"
+          cp "$files/shun-demo-$SOURCE_SHA-$RUN_ATTEMPT/shun.gif" "$DEMO_DIR/shun.gif"
+
+      - name: Decide whether to publish
+        id: decide
+        shell: bash
+        run: |
+          set -euo pipefail
+          git fetch --no-tags origin main
+          main_sha="$(git rev-parse origin/main)"
+          git cat-file -e "$SOURCE_SHA^{commit}"
+          changed="$(git diff --name-only "$SOURCE_SHA" "$main_sha")"
+          main_prov=null
+          git cat-file -e "$main_sha:docs/demo/provenance.json" 2>/dev/null &&
+            main_prov="$(git show "$main_sha:docs/demo/provenance.json")"
+          main_gif="$(git show "$main_sha:docs/demo/shun.gif" | sha256sum | cut -d' ' -f1)"
+          jq -n --arg repo "$GITHUB_REPOSITORY" --arg ev "$GITHUB_EVENT_NAME" --arg ref "$GITHUB_REF" \
+            --arg src "$SOURCE_SHA" --arg main "$main_sha" --arg changed "$changed" \
+            --arg mg "$main_gif" --arg ng "$(sha256sum "$DEMO_DIR/shun.gif" | cut -d' ' -f1)" \
+            --argjson mp "$main_prov" \
+            '{repository:$repo,eventName:$ev,ref:$ref,sourceSha:$src,mainSha:$main,
+              changedPaths:($changed|split("\n")|map(select(length>0))),
+              mainProvenance:$mp,mainGifSha256:$mg,gifSha256:$ng}' > "$DEMO_DIR/facts.json"
+          result="$(node tools/demo/publish.mjs decide --facts "$DEMO_DIR/facts.json")"
+          echo "$result"
+          echo "action=$(jq -r .action <<<"$result")" >> "$GITHUB_OUTPUT"
+          echo "reason=$(jq -r .reason <<<"$result")" >> "$GITHUB_OUTPUT"
+          {
+            echo "### Demo publication"
+            echo "- source: \`$SOURCE_SHA\`"
+            echo "- decision: $result"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Build the proposed tree
+        if: steps.decide.outputs.action == 'publish'
+        id: tree
+        shell: bash
+        run: |
+          set -euo pipefail
+          git checkout --detach origin/main
+          cp "$DEMO_DIR/shun.gif" docs/demo/shun.gif
+          cp "$DEMO_DIR/provenance.json" docs/demo/provenance.json
+          node tools/demo/publish.mjs readme --provenance docs/demo/provenance.json --readme README.md
+          export GIT_INDEX_FILE="$RUNNER_TEMP/demo-index"
+          rm -f "$GIT_INDEX_FILE"
+          git read-tree origin/main
+          git update-index --add -- docs/demo/shun.gif docs/demo/provenance.json README.md
+          tree="$(git write-tree)"
+          git diff --cached --name-only origin/main | node tools/demo/publish.mjs check-branch-paths
+          echo "tree=$tree" >> "$GITHUB_OUTPUT"
+          echo "base=$(git rev-parse origin/main)" >> "$GITHUB_OUTPUT"
+
+      - name: Push the proposal branch and open or update the pull request
+        if: steps.decide.outputs.action == 'publish'
+        shell: bash
+        env:
+          # Exposed only to this step: it fails explicitly when unauthorized.
+          AUTOMATION_TOKEN: ${{ secrets.KATA_APPLY_TOKEN }}
+          TREE: ${{ steps.tree.outputs.tree }}
+          BASE: ${{ steps.tree.outputs.base }}
+          REASON: ${{ steps.decide.outputs.reason }}
+        run: |
+          set -euo pipefail
+          if [ -z "$AUTOMATION_TOKEN" ]; then
+            echo "::error::KATA_APPLY_TOKEN is not configured; cannot open the demo publication PR. Add it (contents + pull requests write) or merge a recording manually."
+            exit 1
+          fi
+          auth="$(printf 'x-access-token:%s' "$AUTOMATION_TOKEN" | base64 -w0)"
+          echo "::add-mask::$auth"
+          remote="https://github.com/$GITHUB_REPOSITORY"
+          gitx() { git -c "http.$remote/.extraheader=AUTHORIZATION: basic $auth" "$@"; }
+          export GH_TOKEN="$AUTOMATION_TOKEN"
+
+          # Freshness: re-read main immediately before pushing. The tree was
+          # built on $BASE; building on anything else would revert main's changes.
+          gitx fetch --no-tags origin main
+          main_sha="$(git rev-parse FETCH_HEAD)"
+          if [ "$main_sha" != "$SOURCE_SHA" ] &&
+             [ "$(git diff --name-only "$SOURCE_SHA" "$main_sha" | node tools/demo/publish.mjs relevant)" = true ]; then
+            echo "Recording superseded by a newer main; skipping."; exit 0
+          fi
+          if [ "$main_sha" != "$BASE" ]; then
+            echo "::error::main moved while publishing ($BASE -> $main_sha); re-run this job."; exit 1
+          fi
+          if git cat-file -e "$main_sha:docs/demo/provenance.json" 2>/dev/null &&
+             [ "$(git show "$main_sha:docs/demo/provenance.json" | jq -r .source_sha)" = "$SOURCE_SHA" ]; then
+            echo "Source revision already published; skipping."; exit 0
+          fi
+
+          parents=(-p "$main_sha")
+          tip=""
+          remote_branch="$(gitx ls-remote --heads origin "refs/heads/$DEMO_BRANCH")"
+          if [ -n "$remote_branch" ]; then
+            gitx fetch --no-tags origin "+refs/heads/$DEMO_BRANCH:refs/remotes/origin/$DEMO_BRANCH"
+            tip="$(git rev-parse "refs/remotes/origin/$DEMO_BRANCH")"
+            # Everything the branch added on top of main must be on the allowlist.
+            base="$(git merge-base "$main_sha" "$tip")"
+            git diff --name-only "$base" "$tip" | node tools/demo/publish.mjs check-branch-paths
+            parents=(-p "$tip" -p "$main_sha")
+          fi
+
+          # No-op churn: the branch already carries exactly this tree.
+          if [ -n "$tip" ] && [ "$(git rev-parse "$tip^{tree}")" = "$TREE" ]; then
+            echo "Publication branch already carries this tree."
+          else
+            msg="chore(demo): update native demo GIF from ${SOURCE_SHA:0:7}"
+            commit="$(git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+              commit-tree "$TREE" "${parents[@]}" -m "$msg" -m "Recorded by run $GITHUB_RUN_ID from $SOURCE_SHA.")"
+            # Plain push: rejected unless it is a fast-forward (no force, no overwrite).
+            gitx push origin "$commit:refs/heads/$DEMO_BRANCH"
+          fi
+
+          open="$(gh pr list --head "$DEMO_BRANCH" --base main --state open --json number --jq 'length')"
+          title="chore(demo): update native demo GIF"
+          body="$(printf '%s\n' \
+            "Automatically recorded native launcher demo (isolated Docker recorder, all scenario and OCR checks passed)." \
+            "" \
+            "- source commit: $SOURCE_SHA" \
+            "- recording run: https://github.com/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
+            "- details and checksums: docs/demo/provenance.json" \
+            "" \
+            "Changes only docs/demo/shun.gif, docs/demo/provenance.json and the README provenance note. Review the GIF, then merge under the normal policy; this PR is not auto-merged.")"
+          case "$open" in
+            0) gh pr create --base main --head "$DEMO_BRANCH" --title "$title" --body "$body" ;;
+            1) gh pr edit "$DEMO_BRANCH" --title "$title" --body "$body" ;;
+            *) echo "::error::Multiple open demo PRs; refusing to continue."; exit 1 ;;
+          esac
