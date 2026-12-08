@@ -142,7 +142,13 @@ fn render_field(
 
 fn is_go_format(template: &str) -> bool {
     static GO_EXPRESSION: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r"^(?:[A-Za-z_]\w*\s+)?\.(?:[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)?$").unwrap()
+        let selector = r"\.(?:[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)?";
+        let literal = r#""(?:\\.|[^"\\])*"|`[^`]*`|[+-]?\d+(?:\.\d+)?|true|false"#;
+        // Require a Go dot selector, optionally inside a command with arguments.
+        regex::Regex::new(&format!(
+            r"^(?:[A-Za-z_]\w*\s+(?:(?:{literal})\s+)*)?{selector}(?:\s+(?:{literal}|{selector}))*$"
+        ))
+        .unwrap()
     });
     if template.contains("{%") {
         return false;
@@ -1848,9 +1854,14 @@ mod tests {
             "--format={{.Names}}",
             "{{.Names}}\t{{.Image}}",
             "{{json .}}",
+            r#"--format={{printf "%s" .Names}}"#,
+            r#"{{printf "%s %s" .Names .Image}}"#,
+            r#"{{printf "%q" .Names "quoted\"text"}}"#,
         ];
         let item = launch_fixture(&tool(), &literal, None);
-        let (_, args, _) = spawned(&item, &["x"], &Default::default());
+        let args = resolve_launch(&item, &strings(&["x"]), &Default::default())
+            .unwrap()
+            .args;
         assert_eq!(
             args,
             [
@@ -1858,6 +1869,9 @@ mod tests {
                 "--format={{.Names}}",
                 "{{.Names}}\t{{.Image}}",
                 "{{json .}}",
+                r#"--format={{printf "%s" .Names}}"#,
+                r#"{{printf "%s %s" .Names .Image}}"#,
+                r#"{{printf "%q" .Names "quoted\"text"}}"#,
                 "x"
             ]
         );
