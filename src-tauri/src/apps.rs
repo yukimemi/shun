@@ -120,7 +120,7 @@ fn render_field(
     }
     let tera = engine.tera_mut();
     if let Err(error) = tera.add_raw_template(FIELD_TEMPLATE, template) {
-        if allow_foreign && is_syntax_error(&error) {
+        if allow_foreign && is_syntax_error(&error) && has_go_format_markers(template) {
             return Ok((template.to_string(), false));
         }
         return Err(error.to_string());
@@ -151,6 +151,30 @@ fn is_syntax_error(error: &teravars::TeraError) -> bool {
                 .unwrap_err()
         });
     std::mem::discriminant(error.kind()) == std::mem::discriminant(SYNTAX_ERROR.kind())
+}
+
+// Only fall back for recognizable foreign syntax. This is a marker check,
+// not a Go parser: a complete Go action must contain a dot selector or be
+// a block terminator. Native syntax errors must not become launch arguments.
+fn has_go_format_markers(template: &str) -> bool {
+    static SELECTOR: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r"(?:^|\s)\.(?:[A-Za-z_]|\s|$)").unwrap());
+    if template.contains("{%") {
+        return false;
+    }
+    let mut has_selector = false;
+    for action in template.split("{{").skip(1) {
+        let Some((expression, _)) = action.split_once("}}") else {
+            return false;
+        };
+        let expression = expression.trim();
+        if SELECTOR.is_match(expression) {
+            has_selector = true;
+        } else if !matches!(expression, "end" | "else") {
+            return false;
+        }
+    }
+    has_selector
 }
 
 pub fn build_template_context(
@@ -2124,6 +2148,9 @@ args = ['--format={{.Names | printf "%s"}}']
             r#"{{ now() | date(format="%Y", locale="en") }}"#,
             r#"{{ now(timezone="Invalid/Zone") }}"#,
             "{{ vars.missing }}",
+            r#"{{ now() | date(format="%Y-%m-%d") }}-{{ args"#,
+            "{{ args | }}",
+            "{{.Names}} {{ args | }}",
         ] {
             let item = launch_fixture(&tool(), &[invalid], None);
             let error = PreparedLaunch::dispatch_and_record(

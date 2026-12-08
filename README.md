@@ -597,7 +597,7 @@ You can use native [Tera 2](https://tera.netlify.app/docs/) template syntax in `
 | `{{ get_env(name="VAR", default="x") }}` | `{{ env.VAR \| default(value="x") }}` |
 | `{{ value \| as_str }}` | `{{ value \| str }}` |
 
-An undefined variable or out-of-range index is an error unless you add `| default(...)`. Unknown filters/functions and launch rendering failures report an error instead of launching or adding a history entry. Arguments that cannot be parsed as Tera syntax are preserved as foreign literal text (for example Go formatting arguments); non-launch fields retain unresolved strings as before.
+An undefined variable or out-of-range index is an error unless you add `| default(...)`. Invalid launch templates report an error instead of launching or adding a history entry. Recognizable Go formatting arguments are preserved as foreign literal text; other literal template syntax can be escaped with `{% raw %}…{% endraw %}`. Non-launch fields retain unresolved strings as before.
 
 `now()` is evaluated at launch, not at configuration load. The official helper defaults to UTC; use `now(timezone="Asia/Tokyo")` or another IANA timezone for local dates. `date(format="…")` accepts strftime formats (default `%Y-%m-%d`) and optional `timezone` and `locale` arguments (locale uses UTS-35 patterns). History replay keeps previously rendered arguments.
 
