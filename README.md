@@ -20,7 +20,9 @@
   <img src="docs/demo/shun.gif" alt="shun demo" width="640" />
 </div>
 
+<!-- demo-provenance:start -->
 The demo is temporarily based on the v1.1.1 recording. To record the current native UI from source and replace it, see [reproducing the demo](tools/demo/README.md).
+<!-- demo-provenance:end -->
 
 ## Features
 

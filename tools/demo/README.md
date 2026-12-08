@@ -30,20 +30,19 @@ The recorder captures 720×420 frames at 10 fps, generates a GIF palette from ch
 
 Before publishing a regenerated GIF, review it at the README display width (640 px). Confirm each scene has visible results and selection, the history ghost and completion list are readable, the Japanese candidate and preview appear, and the final search uses the changed theme. Check for unintended notices, blank scenes or clipping. The recorder prints dimensions, duration and size. Reproducibility means consistent fixtures and scenario, not byte-identical GIFs across dependency versions or capture timing.
 
-## GitHub Actions recording
+## GitHub Actions recording and publication
 
-The `Record native demo` workflow (`.github/workflows/demo.yml`) runs automatically on pull requests changing the recorder (`tools/demo/**`), the workflow itself, or `tools/check-tauri-versions.mjs`. It can also be dispatched manually from the Actions tab. Native OCR has not yet been demonstrated reliable enough for general PR checks, so unrelated PRs are not marked unstable by recording failures. The workflow checks out the exact PR head or dispatch SHA and runs the same Docker recorder on `ubuntu-latest`, without host desktop access or personal configuration.
+The `Record native demo` workflow (`.github/workflows/demo.yml`) records with the same isolated Docker recorder on `ubuntu-latest`, without host desktop access or personal configuration. It runs for pull requests changing the recorder (`tools/demo/**`), the workflow or `tools/check-tauri-versions.mjs`, for pushes to `main` changing the UI, native code, dependencies, configuration or recorder (the list under `on.push.paths`; README and `docs/demo/` are deliberately excluded so a publication never retriggers a recording), and by manual dispatch. Pull request and fork runs are read-only: they record and upload artifacts but never publish and never see a secret.
 
-Find the automatic run for a demo-tooling PR, or dispatch the workflow for the intended branch, and download the artifacts after it succeeds:
+Artifacts are named `shun-demo-<source-sha>-<run-attempt>` (verified GIF) and `shun-demo-review-<source-sha>-<run-attempt>` (review PNGs, scenario screenshots, OCR and launcher logs, `demo-logs/provenance.txt`, `gif.sha256`, `metadata.json`, `record.log`). They expire after 14 days.
 
-```sh
-gh run list --workflow demo.yml --branch <branch>
-gh run view <run-id>
-gh run download <run-id> --dir demo-artifacts
-```
+### Automatic publication
 
-The artifacts are named `shun-demo-<source-sha>-<run-attempt>` (verified GIF) and `shun-demo-review-<source-sha>-<run-attempt>` (review PNGs and logs). They expire after 14 days. The review artifact records the checked-out SHA, run ID, attempt, GIF artifact ID and artifact digest in `demo-logs/provenance.txt`, the recorder output in `demo-logs/record.log`, the GIF checksum in `demo-logs/gif.sha256`, and independently measured dimensions, duration, frame count and byte size in `demo-logs/metadata.json`. `demo-review/` contains GIF-derived stills, scene screenshots, OCR results and launcher logs. On failure, inspect the run logs and available diagnostics; the verified GIF artifact is not published.
+After a successful recording on `main` (push or dispatch on `main` in `yukimemi/shun` only), the separate `publish` job validates the artifacts of that exact run without executing anything from them (`tools/demo/publish.mjs`): artifact IDs, names, digests, run and commit match the GitHub API; provenance, `gif.sha256`, 720×420 dimensions, loop, frame count, duration and the 2,000,000-byte limit are re-measured from the GIF bytes; every scenario (13 scenes plus reset-after-args) has OCR evidence and a screenshot. It then proposes a change through a pull request from `automation/demo-gif`:
 
-Confirm provenance matches the intended source revision. Compare the artifact ID and digest with the run's artifact metadata (`gh api repos/{owner}/{repo}/actions/runs/<run-id>/artifacts`) and compare the downloaded GIF's SHA-256 with `gif.sha256`. Inspect the animation and review stills at 640 px width using the checklist above. Verify looping and the 720×420 dimensions, duration and 2,000,000-byte limit. Only after these checks, copy the downloaded `shun.gif` unchanged into `docs/demo/shun.gif` and submit it for review, recording the run ID, SHA and visual findings.
+- Only `docs/demo/shun.gif`, `docs/demo/provenance.json` and the marked README note change.
+- The recording is skipped when relevant files changed on `main` after the recorded commit (the newer push records itself), when its source revision is already published, or when the GIF is byte-identical to the one on `main`.
+- Each proposal is built from the current `main` tree and pushed as a regular fast-forward commit (merging the previous proposal and `main`); there is no force push. One open PR is reused and updated; more than one open PR fails the job.
+- The `KATA_APPLY_TOKEN` secret (contents and pull requests write, so required CI runs on the PR) is exposed to the final push step only. If it is missing the job fails with an explicit message. Nothing is auto-merged: a maintainer reviews the GIF at 640 px (checklist above) and merges under the normal policy. A dedicated generated-assets branch was rejected: it would keep the GIF off `main` and bypass review.
 
-Before publishing a replacement GIF, use the automatic workflow run for the candidate branch or dispatch it manually if no run was triggered. Confirm all 13 numbered scenes and the additional reset-after-args screenshot; if any fail, inspect the review artifact and correct the failure on the recording branch. After the successful recording and provenance checks above, submit the unchanged GIF and remove the temporary wording in the root README for review.
+Recording timing is not deterministic, so a changed UI normally yields a new GIF; manual dispatch on `main` also publishes. `tools/demo/publish.test.mjs` (run by `npm test`) covers the policy.
