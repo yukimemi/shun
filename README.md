@@ -576,7 +576,7 @@ You can use native [Tera 2](https://tera.netlify.app/docs/) template syntax in `
 | `{{ file_ext }}` | Extension only (e.g. `xlsx`) |
 | `{{ file_dir }}` | Parent directory path |
 
-**Useful Tera 2 expressions** (only Tera 2's documented built-ins are available; shun adds none):
+**Useful Tera 2 expressions** (native built-ins plus shun's launch-time `now()` and `date`):
 
 | Expression | Result |
 |---|---|
@@ -593,11 +593,13 @@ You can use native [Tera 2](https://tera.netlify.app/docs/) template syntax in `
 |---|---|
 | `{{ args_list.0 }}` | `{{ args_list[0] }}` |
 | `{{ args \| urlencode }}` | `{{ args \| replace(from=" ", to="%20") }}` (spaces only) |
-| `{{ now() \| date(format="%Y%m%d") }}` | No replacement: Tera 2 has no `now()` or `date`. Remove it, or compute the stamp in the launched program/script |
+| `{{ now() \| date(format="%Y%m%d") }}` | Same syntax, restored in v6.0.1 for launch templates |
 | `{{ get_env(name="VAR", default="x") }}` | `{{ env.VAR \| default(value="x") }}` |
 | `{{ value \| as_str }}` | `{{ value \| str }}` |
 
-Other Tera 2 behavior to know: an undefined variable or an out-of-range index is an error unless you add `| default(...)`, and a string whose template cannot be parsed or rendered is kept verbatim (for example Go-style `docker ps --format '{{.Names}}'` in `completion_command`). Anything Tera 2 documents, including filters, tests, `{% set %}`, `{% for %}`, and bracket indexing, works in `path`, `args`, `workdir`, and every other string field.
+An undefined variable or out-of-range index is an error unless you add `| default(...)`. Invalid launch templates report an error instead of launching or adding a history entry. Non-launch fields retain unresolved strings (for example Go-style `docker ps --format '{{.Names}}'` in `completion_command`).
+
+`now()` captures local time at launch, not at configuration load; all calls during one launch use the same instant. Use `now(utc=true)` for UTC or `now(timestamp=true)` for Unix seconds. `date(format="…")` accepts strftime formats (default `%Y-%m-%d`); `timezone` and `locale` options are not supported. History replay keeps the previously rendered arguments.
 
 At launch, extra arguments are consumed by the template when `path` or any `args` entry references `args` or `args_list` (in `{{ }}` or in `{% if %}`/`{% for %}`, also indirectly through a `[vars]` entry that expands to such a reference). Otherwise they are appended to `args` as separate arguments. A `workdir` template never consumes them. Words like `"args"` in plain text, string literals, or `vars.args` are not references.
 
@@ -613,11 +615,11 @@ Open shun → `goo` → `Tab` → `rust borrow checker` → `Enter` → opens th
 **Example — Memo files:**
 
 ```toml
-# MemoNew: Tab → type title → Enter → opens "title.md"
+# MemoNew: Tab → type title → Enter → opens "YYYY-MM-DD-title.md"
 [[apps]]
 name       = "MemoNew"
 path       = "nvim"
-args       = ['~/memo/{{ args }}.md']
+args       = ['~/memo/{{ now() | date(format="%Y-%m-%d") }}-{{ args }}.md']
 completion = "none"
 
 # MemoList: Tab → pick existing memo with migemo path completion → Enter

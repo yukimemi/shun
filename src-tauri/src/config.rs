@@ -491,6 +491,7 @@ fn load_options() -> teravars::LoadOptions {
         .preserve_unresolved(true)
         .recover_errors(true)
         .defer_prefix(LAUNCH_TIME_PREFIX);
+    options = options.defer_function("now");
     for name in LAUNCH_TIME_NAMES {
         options = options.defer(*name);
     }
@@ -1938,7 +1939,7 @@ args = ["--query={{ vars.runtime }}"]
             source_file: None,
         };
         let extra = vec!["rust lang".to_string()];
-        let resolved = crate::apps::resolve_launch(&item, &extra, &cfg.vars);
+        let resolved = crate::apps::resolve_launch(&item, &extra, &cfg.vars).unwrap();
         assert_eq!(resolved.args, ["--query=rust lang"]);
     }
 
@@ -2105,7 +2106,8 @@ workdir = "{{ file_dir }}"
         let extra = vec!["main".to_string()];
         let app = &cfg.apps[0];
         let resolved =
-            crate::apps::resolve_launch(&item(&app.path, &app.args, None, None), &extra, &cfg.vars);
+            crate::apps::resolve_launch(&item(&app.path, &app.args, None, None), &extra, &cfg.vars)
+                .unwrap();
         assert_eq!(resolved.path, "/opt/bin/main");
         assert_eq!(
             resolved.args,
@@ -2129,7 +2131,8 @@ workdir = "{{ file_dir }}"
             ),
             &extra,
             &cfg.vars,
-        );
+        )
+        .unwrap();
         assert_eq!(resolved.args, ["/docs/report.xlsx", "report.csv", "main"]);
         assert_eq!(resolved.workdir.as_deref(), Some("/docs"));
     }

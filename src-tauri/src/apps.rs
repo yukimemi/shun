@@ -94,10 +94,9 @@ impl LaunchItem {
     }
 }
 
-/// Render one launch-time string with native Tera 2. A template that cannot be rendered
-/// (unknown filter, undefined variable, syntax error) is returned verbatim.
-pub fn render_template(template: &str, ctx: &Context) -> String {
-    render_field(&mut Engine::new(), template, ctx).0
+/// Render a launch-time preview. Failed previews must not become filesystem paths.
+pub fn render_template(template: &str, ctx: &Context) -> Result<String, String> {
+    render_field(&mut crate::launch_date::engine(), template, ctx).map(|(text, _)| text)
 }
 
 /// Name under which each field is analysed; Tera 2's documented
@@ -108,14 +107,32 @@ const FIELD_TEMPLATE: &str = "shun-launch-field";
 /// variables (`args` / `args_list`). The reference set comes from Tera's own analysis of the
 /// parsed template, so literal words such as `"args"` inside text or string literals, and
 /// members such as `vars.args`, are not references.
-fn render_field(engine: &mut Engine, template: &str, ctx: &Context) -> (String, bool) {
+fn render_field(
+    engine: &mut Engine,
+    template: &str,
+    ctx: &Context,
+) -> Result<(String, bool), String> {
     if !crate::utils::has_template_syntax(template) {
-        return (template.to_string(), false);
+        return Ok((template.to_string(), false));
+    }
+    // A Go field selector is not a Tera expression.
+    if template
+        .trim()
+        .strip_prefix("{{")
+        .and_then(|s| s.strip_suffix("}}"))
+        .is_some_and(|s| {
+            s.trim().strip_prefix('.').is_some_and(|s| {
+                !s.is_empty()
+                    && s.chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.')
+            })
+        })
+    {
+        return Ok((template.to_string(), false));
     }
     let tera = engine.tera_mut();
-    if tera.add_raw_template(FIELD_TEMPLATE, template).is_err() {
-        return (template.to_string(), false);
-    }
+    tera.add_raw_template(FIELD_TEMPLATE, template)
+        .map_err(|e| e.to_string())?;
     let uses_args = tera
         .get_template_variables(FIELD_TEMPLATE)
         .map(|names| {
@@ -124,10 +141,10 @@ fn render_field(engine: &mut Engine, template: &str, ctx: &Context) -> (String, 
                 .any(|n| names.contains(n))
         })
         .unwrap_or(false);
-    match engine.render(template, ctx) {
-        Ok(rendered) => (rendered, uses_args),
-        Err(_) => (template.to_string(), false),
-    }
+    engine
+        .render(template, ctx)
+        .map(|text| (text, uses_args))
+        .map_err(|e| e.to_string())
 }
 
 pub fn build_template_context(
@@ -187,68 +204,88 @@ pub fn resolve_launch(
     item: &LaunchItem,
     extra_args: &[String],
     vars: &std::collections::HashMap<String, String>,
-) -> ResolvedLaunch {
-    let mut engine = Engine::new();
+) -> Result<ResolvedLaunch, String> {
+    resolve_launch_at(item, extra_args, vars, chrono::Local::now().fixed_offset())
+}
+
+pub(crate) fn resolve_launch_at(
+    item: &LaunchItem,
+    extra_args: &[String],
+    vars: &std::collections::HashMap<String, String>,
+    now: chrono::DateTime<chrono::FixedOffset>,
+) -> Result<ResolvedLaunch, String> {
+    let mut engine = crate::launch_date::engine_at(now);
+    let mut render = |field: &str, template: &str, ctx: &Context| {
+        render_field(&mut engine, template, ctx)
+            .map_err(|error| format!("{}: {field} template: {error}", item.name))
+    };
     if let Some(input) = item
         .history_input
         .as_ref()
         .filter(|_| matches!(item.source, ItemSource::History) && extra_args.is_empty())
     {
         let path_ctx = build_template_context(&input.args, vars, item.source_file.as_deref());
-        let (path, path_consumes_args) = render_field(&mut engine, &item.path, &path_ctx);
-        return ResolvedLaunch {
+        let (path, path_consumes_args) = render("path", &item.path, &path_ctx)?;
+        return Ok(ResolvedLaunch {
             path,
             args: if input.render_args {
                 item.args
                     .iter()
-                    .map(|a| render_field(&mut engine, a, &path_ctx).0)
-                    .collect()
+                    .map(|a| render("args", a, &path_ctx).map(|v| v.0))
+                    .collect::<Result<_, _>>()?
             } else {
                 item.args.clone()
             },
             workdir: if input.render_workdir {
                 item.workdir
                     .as_deref()
-                    .map(|w| render_field(&mut engine, w, &path_ctx).0)
+                    .map(|w| render("workdir", w, &path_ctx).map(|v| v.0))
+                    .transpose()?
             } else {
                 item.workdir.clone()
             },
             path_consumes_args,
-        };
+        });
     }
     let ctx = build_template_context(extra_args, vars, item.source_file.as_deref());
-    let (path, path_consumes_args) =
-        if extra_args.is_empty() && crate::utils::has_template_syntax(&item.path) {
-            let item_ctx = build_template_context(&item.args, vars, item.source_file.as_deref());
-            let fallback = render_field(&mut engine, &item.path, &item_ctx);
-            if matches!(item.source, ItemSource::History) || is_url(&fallback.0) {
-                fallback
-            } else {
-                render_field(&mut engine, &item.path, &ctx)
-            }
+    let (path, path_consumes_args) = if matches!(item.source, ItemSource::Path | ItemSource::Url)
+        && item.source_file.is_none()
+    {
+        (item.path.clone(), false)
+    } else if extra_args.is_empty() && crate::utils::has_template_syntax(&item.path) {
+        let item_ctx = build_template_context(&item.args, vars, item.source_file.as_deref());
+        let fallback = render("path", &item.path, &item_ctx);
+        if matches!(item.source, ItemSource::History)
+            || fallback.as_ref().is_ok_and(|v| is_url(&v.0))
+        {
+            fallback?
         } else {
-            render_field(&mut engine, &item.path, &ctx)
-        };
+            render("path", &item.path, &ctx)?
+        }
+    } else {
+        render("path", &item.path, &ctx)?
+    };
     let mut consumed = path_consumes_args;
     let mut args = Vec::with_capacity(item.args.len() + extra_args.len());
     for arg in &item.args {
-        let (rendered, uses_args) = render_field(&mut engine, arg, &ctx);
+        let (rendered, uses_args) = render("args", arg, &ctx)?;
         consumed |= uses_args;
         args.push(rendered);
     }
     let workdir = item
         .workdir
         .as_deref()
-        .map(|w| render_field(&mut engine, w, &ctx).0);
+        .map(|w| render("workdir", w, &ctx).map(|v| v.0))
+        .transpose()?;
     if !consumed {
         args.extend(extra_args.iter().cloned());
     }
-    ResolvedLaunch {
+    Ok(ResolvedLaunch {
         path,
         args,
         workdir,
         path_consumes_args,
-    }
+    })
 }
 
 pub fn launch_with_extra(
@@ -256,7 +293,7 @@ pub fn launch_with_extra(
     extra_args: Vec<String>,
     vars: &std::collections::HashMap<String, String>,
 ) -> Result<(), String> {
-    launch(&resolved_item(item, &extra_args, vars).0)
+    launch(&resolved_item(item, &extra_args, vars)?.0)
 }
 
 /// `item` with its templates rendered and `extra_args` placed by `resolve_launch`.
@@ -264,13 +301,76 @@ pub(crate) fn resolved_item(
     item: &LaunchItem,
     extra_args: &[String],
     vars: &std::collections::HashMap<String, String>,
-) -> (LaunchItem, bool) {
-    let resolved = resolve_launch(item, extra_args, vars);
-    let mut item = item.clone();
-    item.path = resolved.path;
-    item.args = resolved.args;
-    item.workdir = resolved.workdir;
-    (item, resolved.path_consumes_args)
+) -> Result<(LaunchItem, bool), String> {
+    let prepared = PreparedLaunch::from_resolved(item, resolve_launch(item, extra_args, vars)?);
+    Ok((prepared.item, prepared.path_consumes_args))
+}
+
+pub(crate) enum HistoryRecord<'a> {
+    Base(&'a str),
+    Args {
+        key: &'a str,
+        args: &'a [String],
+        launch: Option<crate::history::HistoryLaunch>,
+    },
+}
+
+pub(crate) struct PreparedLaunch {
+    pub item: LaunchItem,
+    path_consumes_args: bool,
+}
+
+impl PreparedLaunch {
+    pub(crate) fn at(
+        item: &LaunchItem,
+        extra: &[String],
+        vars: &std::collections::HashMap<String, String>,
+        now: chrono::DateTime<chrono::FixedOffset>,
+    ) -> Result<Self, String> {
+        Ok(Self::from_resolved(
+            item,
+            resolve_launch_at(item, extra, vars, now)?,
+        ))
+    }
+
+    fn from_resolved(item: &LaunchItem, resolved: ResolvedLaunch) -> Self {
+        let mut item = item.clone();
+        item.path = resolved.path;
+        item.args = resolved.args;
+        item.workdir = resolved.workdir;
+        Self {
+            item,
+            path_consumes_args: resolved.path_consumes_args,
+        }
+    }
+
+    pub(crate) fn history<'a>(
+        &'a self,
+        original: &'a LaunchItem,
+        extra: &'a [String],
+    ) -> HistoryRecord<'a> {
+        let key = original.history_lookup_key();
+        if extra.is_empty() || original.history_key.is_some() {
+            return HistoryRecord::Base(key);
+        }
+        // Path templates need their original input for replay; other items save the final args.
+        if self.path_consumes_args {
+            HistoryRecord::Args {
+                key,
+                args: extra,
+                launch: Some(crate::history::HistoryLaunch {
+                    args: self.item.args.clone(),
+                    workdir: self.item.workdir.clone(),
+                }),
+            }
+        } else {
+            HistoryRecord::Args {
+                key,
+                args: &self.item.args,
+                launch: None,
+            }
+        }
+    }
 }
 
 /// The process-level effect of launching an item, before anything is executed.
@@ -729,7 +829,7 @@ fn history_items_from(config: &Config, history: &crate::history::History) -> Vec
                     completion_command: None,
                     completion_search_mode: None,
                     history_key: Some(history_key),
-                    history_input: entry.launch.as_ref().map(|_| HistoryInput {
+                    history_input: Some(HistoryInput {
                         args: args_vec.clone(),
                         render_args: false,
                         render_workdir: false,
@@ -1210,13 +1310,13 @@ mod tests {
     #[test]
     fn template_args_substitution() {
         let ctx = build_template_context(&["hello world".to_string()], &Default::default(), None);
-        assert_eq!(render_template("{{ args }}", &ctx), "hello world");
+        assert_eq!(render_template("{{ args }}", &ctx).unwrap(), "hello world");
     }
 
     #[test]
     fn template_args_urlencode() {
         let ctx = build_template_context(&["hello world".to_string()], &Default::default(), None);
-        let result = render_template(r#"{{ args | replace(from=" ", to="%20") }}"#, &ctx);
+        let result = render_template(r#"{{ args | replace(from=" ", to="%20") }}"#, &ctx).unwrap();
         assert_eq!(result, "hello%20world");
     }
 
@@ -1228,7 +1328,7 @@ mod tests {
             None,
         );
         assert_eq!(
-            render_template("{{ args_list | join(sep=',') }}", &ctx),
+            render_template("{{ args_list | join(sep=',') }}", &ctx).unwrap(),
             "foo,bar"
         );
     }
@@ -1237,7 +1337,7 @@ mod tests {
     fn template_no_placeholder_unchanged() {
         let ctx = build_template_context(&["something".to_string()], &Default::default(), None);
         assert_eq!(
-            render_template("https://example.com", &ctx),
+            render_template("https://example.com", &ctx).unwrap(),
             "https://example.com"
         );
     }
@@ -1252,7 +1352,8 @@ mod tests {
         let result = render_template(
             r#"https://www.google.com/search?q={{ args | replace(from=" ", to="%20") }}"#,
             &ctx,
-        );
+        )
+        .unwrap();
         assert_eq!(
             result,
             "https://www.google.com/search?q=rust%20borrow%20checker"
@@ -1263,7 +1364,7 @@ mod tests {
     fn template_env_var() {
         std::env::set_var("SHUN_TEST_VAR", "hello");
         let ctx = build_template_context(&[], &Default::default(), None);
-        let result = render_template("{{ env.SHUN_TEST_VAR }}/world", &ctx);
+        let result = render_template("{{ env.SHUN_TEST_VAR }}/world", &ctx).unwrap();
         assert_eq!(result, "hello/world");
     }
 
@@ -1272,15 +1373,15 @@ mod tests {
         let mut vars = std::collections::HashMap::new();
         vars.insert("src_dir".to_string(), "/home/user/src".to_string());
         let ctx = build_template_context(&["myproject".to_string()], &vars, None);
-        let result = render_template("{{ vars.src_dir }}/{{ args }}", &ctx);
+        let result = render_template("{{ vars.src_dir }}/{{ args }}", &ctx).unwrap();
         assert_eq!(result, "/home/user/src/myproject");
     }
 
     #[test]
     fn template_vars_empty_by_default() {
         let ctx = build_template_context(&[], &Default::default(), None);
-        // 未定義 vars は Tera エラーになるが render_template はそのまま返す
-        let result = render_template("{{ vars.missing | default(value=\"fallback\") }}", &ctx);
+        let result =
+            render_template("{{ vars.missing | default(value=\"fallback\") }}", &ctx).unwrap();
         assert_eq!(result, "fallback");
     }
 
@@ -1313,7 +1414,7 @@ mod tests {
         let mut vars = std::collections::HashMap::new();
         vars.insert("memo_path".to_string(), "~/.memolist/todo.md".to_string());
         let ctx = build_template_context(&[], &vars, None);
-        let rendered = render_template("{{ vars.memo_path }}", &ctx);
+        let rendered = render_template("{{ vars.memo_path }}", &ctx).unwrap();
         // rendered is still "~/.memolist/todo.md" — expand_path in launch() finishes the job
         assert_eq!(rendered, "~/.memolist/todo.md");
         let expanded = crate::utils::expand_path(&rendered);
@@ -1332,7 +1433,7 @@ mod tests {
             "{{ env.USERPROFILE }}/.memolist/todo.md".to_string(),
         );
         let ctx = build_template_context(&[], &vars, None);
-        let rendered = render_template("{{ vars.memo_path }}", &ctx);
+        let rendered = render_template("{{ vars.memo_path }}", &ctx).unwrap();
         // the inner {{ }} is NOT re-rendered
         assert!(
             rendered.contains("{{ env.USERPROFILE }}"),
@@ -1350,20 +1451,25 @@ mod tests {
             Some("/home/user/docs/report.xlsx"),
         );
         assert_eq!(
-            render_template("{{ file_path }}", &ctx),
+            render_template("{{ file_path }}", &ctx).unwrap(),
             "/home/user/docs/report.xlsx"
         );
-        assert_eq!(render_template("{{ file_name }}", &ctx), "report.xlsx");
-        assert_eq!(render_template("{{ file_stem }}", &ctx), "report");
-        assert_eq!(render_template("{{ file_ext }}", &ctx), "xlsx");
-        assert_eq!(render_template("{{ file_dir }}", &ctx), "/home/user/docs");
+        assert_eq!(
+            render_template("{{ file_name }}", &ctx).unwrap(),
+            "report.xlsx"
+        );
+        assert_eq!(render_template("{{ file_stem }}", &ctx).unwrap(), "report");
+        assert_eq!(render_template("{{ file_ext }}", &ctx).unwrap(), "xlsx");
+        assert_eq!(
+            render_template("{{ file_dir }}", &ctx).unwrap(),
+            "/home/user/docs"
+        );
     }
 
     #[test]
     fn template_file_variables_absent_when_no_source_file() {
         let ctx = build_template_context(&[], &Default::default(), None);
-        // undefined variables fall back to the raw template (Tera error → original string)
-        let result = render_template("{{ file_path | default(value=\"none\") }}", &ctx);
+        let result = render_template("{{ file_path | default(value=\"none\") }}", &ctx).unwrap();
         assert_eq!(result, "none");
     }
 
@@ -1577,8 +1683,11 @@ mod tests {
         assert_eq!(item.workdir.as_deref(), Some("{{ file_dir }}"));
         // テンプレートが正しく展開されること
         let ctx = build_template_context(&[], &Default::default(), item.source_file.as_deref());
-        assert_eq!(render_template("{{ file_path }}", &ctx), "C:/docs/note.md");
-        assert_eq!(render_template("{{ file_dir }}", &ctx), "C:/docs");
+        assert_eq!(
+            render_template("{{ file_path }}", &ctx).unwrap(),
+            "C:/docs/note.md"
+        );
+        assert_eq!(render_template("{{ file_dir }}", &ctx).unwrap(), "C:/docs");
     }
 
     // --- launch resolution and actual process arguments ---
@@ -1616,7 +1725,7 @@ mod tests {
         extra: &[&str],
         vars: &std::collections::HashMap<String, String>,
     ) -> (String, Vec<String>, Option<String>) {
-        let plan = launch_plan(&resolved_item(item, &strings(extra), vars).0);
+        let plan = launch_plan(&resolved_item(item, &strings(extra), vars).unwrap().0);
         #[cfg(any(target_os = "windows", target_os = "macos"))]
         let LaunchPlan::Spawn(cmd) = plan
         else {
@@ -1660,11 +1769,7 @@ mod tests {
         );
         let (_, args, _) = spawned(&item, &["x", "y"], &Default::default());
         assert_eq!(args, ["--fixed", "x"]);
-        // Without extra args the block is false at launch; an out-of-range index is an
-        // undefined value in Tera 2 (an error unless `| default(...)` is used), so that
-        // template is kept verbatim.
-        let (_, args, _) = spawned(&item, &[], &Default::default());
-        assert_eq!(args, ["", "{{ args_list[0] }}"]);
+        assert!(resolve_launch(&item, &[], &Default::default()).is_err());
     }
 
     #[test]
@@ -1708,11 +1813,142 @@ mod tests {
     }
 
     #[test]
-    fn unrenderable_templates_stay_verbatim_and_append_extra_args() {
-        // Tera 2 has no `urlencode` filter and Go-style templates are not Tera syntax.
-        let item = launch_fixture(&tool(), &["{{ args | urlencode }}", "{{.Names}}"], None);
+    fn invalid_launch_template_is_an_error() {
+        let item = launch_fixture(&tool(), &["{{ args | urlencode }}"], None);
+        let error = resolve_launch(&item, &strings(&["x"]), &Default::default()).unwrap_err();
+        assert!(error.contains("test: args template"), "{error}");
+    }
+
+    #[test]
+    fn foreign_template_stays_literal() {
+        let item = launch_fixture(&tool(), &["{{.Names}}"], None);
         let (_, args, _) = spawned(&item, &["x"], &Default::default());
-        assert_eq!(args, ["{{ args | urlencode }}", "{{.Names}}", "x"]);
+        assert_eq!(args, ["{{.Names}}", "x"]);
+    }
+
+    #[test]
+    fn dated_launches_use_one_clock_and_replay_saved_arguments() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("config.toml"), r#"
+[vars]
+memo_path = "~/.memolist"
+junk_path = "~/junk"
+[[apps]]
+name = "MemoNew"
+path = "todoke"
+completion = "none"
+args = ['{{ vars.memo_path }}/{{ now() | date(format="%Y-%m-%d") }}-{{ args }}.md']
+[[apps]]
+name = "JunkNew"
+path = "todoke"
+args = ['{{ vars.junk_path }}/{{ now() | date(format="%Y") }}/{{ now() | date(format="%m") }}/{{ now() | date(format="%Y-%m-%d") }}-{{ now() | date(format="%H%M%S") }}.{{ args }}']
+[[apps]]
+name = "Clock"
+path = "todoke"
+args = ['{{ now() }}', '{{ now(utc=true) }}', '{{ now(timestamp=true) | date(format="%H%M%S") }}']
+completion_command = "docker ps --format '{{.Names}}'"
+"#).unwrap();
+        let (config, warnings) = crate::config::load_config_from_dir(dir.path());
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let before = chrono::DateTime::parse_from_rfc3339("2026-12-09T23:59:59+09:00").unwrap();
+        let after = chrono::DateTime::parse_from_rfc3339("2026-12-10T00:00:00+09:00").unwrap();
+        let memo = launch_item_from_entry(&config.apps[0]);
+        let junk = launch_item_from_entry(&config.apps[1]);
+        let clock = launch_item_from_entry(&config.apps[2]);
+        let extra = strings(&["hogehoge"]);
+        let first = PreparedLaunch::at(&memo, &extra, &config.vars, before).unwrap();
+        assert_eq!(first.item.args, ["~/.memolist/2026-12-09-hogehoge.md"]);
+        let plan = launch_plan(&first.item);
+        #[cfg(any(target_os = "macos", windows))]
+        let LaunchPlan::Spawn(cmd) = plan
+        else {
+            panic!("expected a process")
+        };
+        #[cfg(not(any(target_os = "macos", windows)))]
+        let LaunchPlan::Spawn(cmd) = plan;
+        assert_eq!(
+            cmd.get_args().collect::<Vec<_>>(),
+            [std::ffi::OsStr::new(&crate::utils::expand_path(
+                &first.item.args[0]
+            ))]
+        );
+        assert_eq!(
+            resolve_launch_at(&memo, &extra, &config.vars, after)
+                .unwrap()
+                .args,
+            ["~/.memolist/2026-12-10-hogehoge.md"]
+        );
+        assert_eq!(
+            resolve_launch_at(&junk, &strings(&["txt"]), &config.vars, before)
+                .unwrap()
+                .args,
+            ["~/junk/2026/12/2026-12-09-235959.txt"]
+        );
+        assert_eq!(
+            resolve_launch_at(&junk, &strings(&["txt"]), &config.vars, after)
+                .unwrap()
+                .args,
+            ["~/junk/2026/12/2026-12-10-000000.txt"]
+        );
+        assert_eq!(
+            resolve_launch_at(&clock, &[], &config.vars, before)
+                .unwrap()
+                .args,
+            [
+                "2026-12-09T23:59:59+09:00",
+                "2026-12-09T14:59:59+00:00",
+                "145959"
+            ]
+        );
+        assert_eq!(
+            resolve_launch_at(&clock, &[], &config.vars, after)
+                .unwrap()
+                .args,
+            [
+                "2026-12-10T00:00:00+09:00",
+                "2026-12-09T15:00:00+00:00",
+                "150000"
+            ]
+        );
+        assert_eq!(
+            clock.completion_command.as_deref(),
+            Some("docker ps --format '{{.Names}}'")
+        );
+        let HistoryRecord::Args { key, args, launch } = first.history(&memo, &extra) else {
+            panic!("expected combined history entry");
+        };
+        assert_eq!(key, "MemoNew");
+        assert_eq!(args, ["~/.memolist/2026-12-09-hogehoge.md"]);
+        assert!(launch.is_none());
+        let history = crate::history::History {
+            entries: vec![crate::history::HistoryEntry {
+                key: key.to_string(),
+                args: Some(args.to_vec()),
+                launch,
+                count: 1,
+                last_used: 1,
+            }],
+            ..Default::default()
+        };
+        let replay = history_items_from(&config, &history);
+        assert_eq!(
+            resolve_launch_at(&replay[0], &[], &config.vars, after)
+                .unwrap()
+                .args,
+            first.item.args
+        );
+        for (invalid, reason) in [
+            (r#"{{ now() | date(format="%Q") }}"#, "Invalid date format"),
+            ("{{ now(bogus=true) }}", "Unsupported date/time option"),
+            ("{{ vars.missing }}", "missing"),
+        ] {
+            let item = launch_fixture(&tool(), &[invalid], None);
+            let error = PreparedLaunch::at(&item, &extra, &config.vars, before)
+                .err()
+                .unwrap();
+            assert!(error.contains("test: args template"), "{error}");
+            assert!(error.contains(reason), "{error}");
+        }
     }
 
     #[test]
@@ -1730,7 +1966,8 @@ mod tests {
                 ..Default::default()
             };
             let extra = strings(&["{{os}}"]);
-            let (prepared, path_consumes_args) = resolved_item(&item, &extra, &config.vars);
+            let (prepared, path_consumes_args) =
+                resolved_item(&item, &extra, &config.vars).unwrap();
             assert!(path_consumes_args);
             assert_eq!(prepared.args, ["--flag", "{{os}}"]);
             let history = crate::history::History {
@@ -1748,7 +1985,7 @@ mod tests {
             };
             let history = serde_json::from_str(&serde_json::to_string(&history).unwrap()).unwrap();
             let items = history_items_from(&config, &history);
-            let (replayed, _) = resolved_item(&items[0], &[], &config.vars);
+            let (replayed, _) = resolved_item(&items[0], &[], &config.vars).unwrap();
             assert_eq!(replayed.path, prepared.path);
             assert_eq!(replayed.args, prepared.args);
             assert_eq!(replayed.workdir, prepared.workdir);
@@ -1756,7 +1993,7 @@ mod tests {
                 assert_eq!(replayed.path, "https://example.com/{{os}}");
                 config.apps[0].path = "https://example.org/{{ args_list[0] }}".into();
                 let items = history_items_from(&config, &history);
-                let (replayed, _) = resolved_item(&items[0], &[], &config.vars);
+                let (replayed, _) = resolved_item(&items[0], &[], &config.vars).unwrap();
                 assert_eq!(replayed.path, "https://example.org/{{os}}");
                 assert_eq!(replayed.args, prepared.args);
             } else {
@@ -1775,7 +2012,7 @@ mod tests {
                     // The item crosses the frontend boundary before launch.
                     let item =
                         serde_json::from_str(&serde_json::to_string(&item).unwrap()).unwrap();
-                    let (replayed, _) = resolved_item(&item, &[], &config.vars);
+                    let (replayed, _) = resolved_item(&item, &[], &config.vars).unwrap();
                     assert_eq!(replayed.path, prepared.path);
                     if override_args {
                         assert_eq!(replayed.args, ["exe", "{{os}}"]);
@@ -1797,11 +2034,13 @@ mod tests {
         let item = launch_fixture("https://example.com/{{ args }}", &["default"], None);
         let vars = Default::default();
         assert_eq!(
-            resolve_launch(&item, &[], &vars).path,
+            resolve_launch(&item, &[], &vars).unwrap().path,
             "https://example.com/default"
         );
         assert_eq!(
-            resolve_launch(&item, &strings(&["query"]), &vars).path,
+            resolve_launch(&item, &strings(&["query"]), &vars)
+                .unwrap()
+                .path,
             "https://example.com/query"
         );
     }

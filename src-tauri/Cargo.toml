@@ -1,6 +1,6 @@
 [package]
 name = "shun"
-version = "6.0.0"
+version = "6.0.1"
 description = "A Tauri App"
 authors = ["you"]
 edition = "2021"
@@ -33,6 +33,7 @@ rustmigemo = { git = "https://github.com/yukimemi/rustmigemo", rev = "36a17c4f3e
 regex = "1"
 parking_lot = "0.13"
 teravars = { version = "0.13.0", default-features = false, features = ["merge"] }
+chrono = "0.4"
 
 
 [target.'cfg(windows)'.dependencies]
