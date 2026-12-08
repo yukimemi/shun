@@ -63,6 +63,8 @@ pub struct LaunchItem {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HistoryInput {
     args: Vec<String>,
+    #[serde(default)]
+    literal_path: bool,
     render_args: bool,
     render_workdir: bool,
 }
@@ -115,24 +117,15 @@ fn render_field(
     if !crate::utils::has_template_syntax(template) {
         return Ok((template.to_string(), false));
     }
-    // A Go field selector is not a Tera expression.
-    if template
-        .trim()
-        .strip_prefix("{{")
-        .and_then(|s| s.strip_suffix("}}"))
-        .is_some_and(|s| {
-            s.trim().strip_prefix('.').is_some_and(|s| {
-                !s.is_empty()
-                    && s.chars()
-                        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.')
-            })
-        })
-    {
-        return Ok((template.to_string(), false));
-    }
     let tera = engine.tera_mut();
-    tera.add_raw_template(FIELD_TEMPLATE, template)
-        .map_err(|e| e.to_string())?;
+    if let Err(error) = tera.add_raw_template(FIELD_TEMPLATE, template) {
+        // Recognize foreign Go selectors and commands without swallowing Tera
+        // compilation errors (including unregistered functions and filters).
+        if is_go_format(template) {
+            return Ok((template.to_string(), false));
+        }
+        return Err(error.to_string());
+    }
     let uses_args = tera
         .get_template_variables(FIELD_TEMPLATE)
         .map(|names| {
@@ -145,6 +138,22 @@ fn render_field(
         .render(template, ctx)
         .map(|text| (text, uses_args))
         .map_err(|e| e.to_string())
+}
+
+fn is_go_format(template: &str) -> bool {
+    static GO_EXPRESSION: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"^(?:[A-Za-z_]\w*\s+)?\.(?:[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)?$").unwrap()
+    });
+    if template.contains("{%") {
+        return false;
+    }
+    let mut fields = template.split("{{");
+    fields.next();
+    fields.all(|field| {
+        field
+            .split_once("}}")
+            .is_some_and(|(expression, _)| GO_EXPRESSION.is_match(expression.trim()))
+    })
 }
 
 pub fn build_template_context(
@@ -225,7 +234,11 @@ pub(crate) fn resolve_launch_at(
         .filter(|_| matches!(item.source, ItemSource::History) && extra_args.is_empty())
     {
         let path_ctx = build_template_context(&input.args, vars, item.source_file.as_deref());
-        let (path, path_consumes_args) = render("path", &item.path, &path_ctx)?;
+        let (path, path_consumes_args) = if input.literal_path {
+            (item.path.clone(), false)
+        } else {
+            render("path", &item.path, &path_ctx)?
+        };
         return Ok(ResolvedLaunch {
             path,
             args: if input.render_args {
@@ -248,8 +261,13 @@ pub(crate) fn resolve_launch_at(
         });
     }
     let ctx = build_template_context(extra_args, vars, item.source_file.as_deref());
-    let (path, path_consumes_args) = if matches!(item.source, ItemSource::Path | ItemSource::Url)
-        && item.source_file.is_none()
+    let (path, path_consumes_args) = if matches!(
+        item.source,
+        ItemSource::Path | ItemSource::Url | ItemSource::ScanDir | ItemSource::System
+    ) && item
+        .source_file
+        .as_ref()
+        .is_none_or(|original| original == &item.path)
     {
         (item.path.clone(), false)
     } else if extra_args.is_empty() && crate::utils::has_template_syntax(&item.path) {
@@ -693,6 +711,9 @@ pub fn apply_overrides(item: &mut LaunchItem, overrides: &[AppOverride]) {
     // path が指定されていれば実行ファイルを差し替え
     if let Some(ref v) = ov.path {
         item.path = v.clone();
+        if let Some(input) = &mut item.history_input {
+            input.literal_path = false;
+        }
     }
     if let Some(ref v) = ov.completion {
         item.completion = v.clone();
@@ -831,6 +852,7 @@ fn history_items_from(config: &Config, history: &crate::history::History) -> Vec
                     history_key: Some(history_key),
                     history_input: Some(HistoryInput {
                         args: args_vec.clone(),
+                        literal_path: app_entry.is_none(),
                         render_args: false,
                         render_workdir: false,
                     }),
@@ -1821,9 +1843,86 @@ mod tests {
 
     #[test]
     fn foreign_template_stays_literal() {
-        let item = launch_fixture(&tool(), &["{{.Names}}"], None);
+        let literal = [
+            "{{.Names}}",
+            "--format={{.Names}}",
+            "{{.Names}}\t{{.Image}}",
+            "{{json .}}",
+        ];
+        let item = launch_fixture(&tool(), &literal, None);
         let (_, args, _) = spawned(&item, &["x"], &Default::default());
-        assert_eq!(args, ["{{.Names}}", "x"]);
+        assert_eq!(
+            args,
+            [
+                "{{.Names}}",
+                "--format={{.Names}}",
+                "{{.Names}}\t{{.Image}}",
+                "{{json .}}",
+                "x"
+            ]
+        );
+        let mixed = launch_fixture(&tool(), &["{{.Names}} {{ args | urlencode }}"], None);
+        assert!(resolve_launch(&mixed, &[], &Default::default()).is_err());
+    }
+
+    #[test]
+    fn discovered_paths_are_literal_unless_overridden() {
+        let path = format!("{TOOL_DIR}/{{{{draft}}}}.exe");
+        for source in [
+            ItemSource::ScanDir,
+            ItemSource::System,
+            ItemSource::Path,
+            ItemSource::Url,
+        ] {
+            let mut item = launch_fixture(&path, &[], None);
+            item.source = source;
+            assert_eq!(
+                resolve_launch(&item, &[], &Default::default())
+                    .unwrap()
+                    .path,
+                path
+            );
+            apply_overrides(
+                &mut item,
+                &[make_override(
+                    "test",
+                    None,
+                    None,
+                    Some(vec!["{{ file_name }}"]),
+                    None,
+                )],
+            );
+            let resolved = resolve_launch(&item, &[], &Default::default()).unwrap();
+            assert_eq!(resolved.path, path);
+            assert_eq!(resolved.args, ["{{draft}}.exe"]);
+            apply_overrides(
+                &mut item,
+                &[make_override("test", None, Some("{{ args }}"), None, None)],
+            );
+            assert_eq!(
+                resolve_launch(&item, &strings(&["replacement"]), &Default::default())
+                    .unwrap()
+                    .path,
+                "replacement"
+            );
+        }
+        let history = crate::history::History {
+            entries: vec![crate::history::HistoryEntry {
+                key: path.clone(),
+                args: Some(strings(&["x"])),
+                launch: None,
+                count: 1,
+                last_used: 1,
+            }],
+            ..Default::default()
+        };
+        let replay = history_items_from(&Config::default(), &history);
+        assert_eq!(
+            resolve_launch(&replay[0], &[], &Default::default())
+                .unwrap()
+                .path,
+            path
+        );
     }
 
     #[test]
