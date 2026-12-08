@@ -105,9 +105,13 @@ verify_screen() {
                 # but sparse page OCR misses it and mistakes the input caret for
                 # letters. Require each expected string in its own UI region.
                 local input candidate preview=''
-                # Bookworm's Tesseract 5.3 reads the visible "giji" as "gi"
-                # in scene-08 without contrast normalization.
-                input=$(read_region "$screenshot" '180:36:30:69' eng 7 'format=gray,format=rgb24,normalize')
+                local input_crop='180:36:30:69' normalization='format=gray,format=rgb24,normalize'
+                input=$(read_region "$screenshot" "$input_crop" eng 7 "$normalization")
+                # The blinking caret can cause OCR to drop letters at 4x.
+                # Read the same full line at another scale before rejecting it.
+                if [[ "$input" != giji ]]; then
+                    input=$(read_region "$screenshot" "$input_crop" eng 7 "$normalization" 3)
+                fi
                 candidate=$(read_region "$screenshot" '120:32:30:120' jpn 7)
                 matched=false
                 if [[ "$input" == giji && "$candidate" == 議事録 ]]; then
@@ -177,8 +181,9 @@ verify_screen() {
     return 1
 }
 read_region() {
+    local scale=${6:-4}
     ffmpeg -hide_banner -loglevel error -y -filter_threads 1 -i "$1" \
-        -vf "crop=$2${5:+,$5},scale=iw*4:ih*4:flags=lanczos,format=gray,negate" "$root/region.png"
+        -vf "crop=$2${5:+,$5},scale=iw*$scale:ih*$scale:flags=lanczos,format=gray,negate" "$root/region.png"
     ocr "$root/region.png" "$3" "$4"
 }
 show() { shun show; focus; settle; }
