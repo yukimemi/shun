@@ -29,7 +29,6 @@ mod frontend_delivery;
 mod history;
 #[cfg(target_os = "windows")]
 mod kbhook;
-mod launch_date;
 mod migemo;
 #[cfg(target_os = "linux")]
 mod niri;
@@ -308,7 +307,8 @@ fn completion_prefix_renders_dates_and_rejects_failed_templates() {
         extract_template_base_path(&args, &vars).as_deref(),
         Some("~/junk/2026/12/")
     );
-    let invalid = vec![r#"~/junk/{{ now() | date(format="%Q") }}/{{ args }}"#.to_string()];
+    let invalid =
+        vec![r#"~/junk/{{ now() | date(format="%Y", locale="en") }}/{{ args }}"#.to_string()];
     assert_eq!(extract_template_base_path(&invalid, &vars), None);
 }
 
@@ -333,19 +333,29 @@ fn launch_item(
         (vars, max)
     };
 
-    let prepared =
-        apps::PreparedLaunch::at(&item, &extra, &vars, chrono::Local::now().fixed_offset())?;
-    match prepared.history(&item, &extra) {
-        apps::HistoryRecord::Base(key) => history::record(key, history_max_items),
-        apps::HistoryRecord::Args { key, args, launch } => {
-            history::record_args(key, args, launch, history_max_items);
-        }
-    }
-    let prepared = prepared.item;
+    apps::PreparedLaunch::dispatch_and_record(
+        &item,
+        &extra,
+        &vars,
+        |prepared| dispatch_launch(prepared, &item, &extra),
+        |record| match record {
+            apps::HistoryRecord::Base(key) => history::record(key, history_max_items),
+            apps::HistoryRecord::Args { key, args, launch } => {
+                history::record_args(key, args, launch, history_max_items)
+            }
+        },
+    )?;
 
     // 起動後にキャッシュを更新（次回表示時に history items が反映される）
     refresh_cache_bg(Arc::clone(state.inner()));
+    Ok(())
+}
 
+fn dispatch_launch(
+    prepared: &apps::LaunchItem,
+    item: &apps::LaunchItem,
+    extra: &[String],
+) -> Result<(), String> {
     let path = &prepared.path;
     if apps::is_url(path) {
         // The Rust opener API uses OS handlers directly; URL scopes only apply to IPC calls.
@@ -370,7 +380,7 @@ fn launch_item(
         let expanded = expanded.replace('/', "\\");
         crate::opener::open_path(expanded)
     } else {
-        apps::launch(&prepared)
+        apps::launch(prepared)
     }
 }
 

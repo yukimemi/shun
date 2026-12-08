@@ -98,7 +98,7 @@ impl LaunchItem {
 
 /// Render a launch-time preview. Failed previews must not become filesystem paths.
 pub fn render_template(template: &str, ctx: &Context) -> Result<String, String> {
-    render_field(&mut crate::launch_date::engine(), template, ctx).map(|(text, _)| text)
+    render_field(&mut Engine::new(), template, ctx, false).map(|(text, _)| text)
 }
 
 /// Name under which each field is analysed; Tera 2's documented
@@ -113,15 +113,14 @@ fn render_field(
     engine: &mut Engine,
     template: &str,
     ctx: &Context,
+    allow_foreign: bool,
 ) -> Result<(String, bool), String> {
     if !crate::utils::has_template_syntax(template) {
         return Ok((template.to_string(), false));
     }
     let tera = engine.tera_mut();
     if let Err(error) = tera.add_raw_template(FIELD_TEMPLATE, template) {
-        // Recognize foreign Go selectors and commands without swallowing Tera
-        // compilation errors (including unregistered functions and filters).
-        if is_go_format(template) {
+        if allow_foreign && is_syntax_error(&error) {
             return Ok((template.to_string(), false));
         }
         return Err(error.to_string());
@@ -140,26 +139,18 @@ fn render_field(
         .map_err(|e| e.to_string())
 }
 
-fn is_go_format(template: &str) -> bool {
-    static GO_EXPRESSION: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        let selector = r"\.(?:[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)?";
-        let literal = r#""(?:\\.|[^"\\])*"|`[^`]*`|[+-]?\d+(?:\.\d+)?|true|false"#;
-        // Require a Go dot selector, optionally inside a command with arguments.
-        regex::Regex::new(&format!(
-            r"^(?:[A-Za-z_]\w*\s+(?:(?:{literal})\s+)*)?{selector}(?:\s+(?:{literal}|{selector}))*$"
-        ))
-        .unwrap()
-    });
-    if template.contains("{%") {
-        return false;
-    }
-    let mut fields = template.split("{{");
-    fields.next();
-    fields.all(|field| {
-        field
-            .split_once("}}")
-            .is_some_and(|(expression, _)| GO_EXPRESSION.is_match(expression.trim()))
-    })
+// Tera distinguishes lexer/parser errors from reference validation errors.
+// teravars re-exports TeraError but not ErrorKind, so compare its public kind
+// against a parser error rather than inspecting diagnostic text or Go syntax.
+fn is_syntax_error(error: &teravars::TeraError) -> bool {
+    static SYNTAX_ERROR: std::sync::LazyLock<teravars::TeraError> =
+        std::sync::LazyLock::new(|| {
+            Engine::new_minimal()
+                .tera_mut()
+                .add_raw_template("syntax", "{{")
+                .unwrap_err()
+        });
+    std::mem::discriminant(error.kind()) == std::mem::discriminant(SYNTAX_ERROR.kind())
 }
 
 pub fn build_template_context(
@@ -220,18 +211,17 @@ pub fn resolve_launch(
     extra_args: &[String],
     vars: &std::collections::HashMap<String, String>,
 ) -> Result<ResolvedLaunch, String> {
-    resolve_launch_at(item, extra_args, vars, chrono::Local::now().fixed_offset())
+    resolve_launch_with_engine(item, extra_args, vars, Engine::new())
 }
 
-pub(crate) fn resolve_launch_at(
+fn resolve_launch_with_engine(
     item: &LaunchItem,
     extra_args: &[String],
     vars: &std::collections::HashMap<String, String>,
-    now: chrono::DateTime<chrono::FixedOffset>,
+    mut engine: Engine,
 ) -> Result<ResolvedLaunch, String> {
-    let mut engine = crate::launch_date::engine_at(now);
     let mut render = |field: &str, template: &str, ctx: &Context| {
-        render_field(&mut engine, template, ctx)
+        render_field(&mut engine, template, ctx, field == "args")
             .map_err(|error| format!("{}: {field} template: {error}", item.name))
     };
     if let Some(input) = item
@@ -345,16 +335,28 @@ pub(crate) struct PreparedLaunch {
 }
 
 impl PreparedLaunch {
-    pub(crate) fn at(
+    pub(crate) fn new(
         item: &LaunchItem,
         extra: &[String],
         vars: &std::collections::HashMap<String, String>,
-        now: chrono::DateTime<chrono::FixedOffset>,
     ) -> Result<Self, String> {
         Ok(Self::from_resolved(
             item,
-            resolve_launch_at(item, extra, vars, now)?,
+            resolve_launch(item, extra, vars)?,
         ))
+    }
+
+    pub(crate) fn dispatch_and_record(
+        item: &LaunchItem,
+        extra: &[String],
+        vars: &std::collections::HashMap<String, String>,
+        dispatch: impl FnOnce(&LaunchItem) -> Result<(), String>,
+        record: impl FnOnce(HistoryRecord<'_>),
+    ) -> Result<(), String> {
+        let prepared = Self::new(item, extra, vars)?;
+        dispatch(&prepared.item)?;
+        record(prepared.history(item, extra));
+        Ok(())
     }
 
     fn from_resolved(item: &LaunchItem, resolved: ResolvedLaunch) -> Self {
@@ -1842,7 +1844,7 @@ mod tests {
 
     #[test]
     fn invalid_launch_template_is_an_error() {
-        let item = launch_fixture(&tool(), &["{{ args | urlencode }}"], None);
+        let item = launch_fixture(&tool(), &["{{ args | unknown_filter }}"], None);
         let error = resolve_launch(&item, &strings(&["x"]), &Default::default()).unwrap_err();
         assert!(error.contains("test: args template"), "{error}");
     }
@@ -1857,6 +1859,8 @@ mod tests {
             r#"--format={{printf "%s" .Names}}"#,
             r#"{{printf "%s %s" .Names .Image}}"#,
             r#"{{printf "%q" .Names "quoted\"text"}}"#,
+            r#"{{.Names | printf "%s"}}"#,
+            "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}",
         ];
         let item = launch_fixture(&tool(), &literal, None);
         let args = resolve_launch(&item, &strings(&["x"]), &Default::default())
@@ -1872,11 +1876,11 @@ mod tests {
                 r#"--format={{printf "%s" .Names}}"#,
                 r#"{{printf "%s %s" .Names .Image}}"#,
                 r#"{{printf "%q" .Names "quoted\"text"}}"#,
+                r#"{{.Names | printf "%s"}}"#,
+                "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}",
                 "x"
             ]
         );
-        let mixed = launch_fixture(&tool(), &["{{.Names}} {{ args | urlencode }}"], None);
-        assert!(resolve_launch(&mixed, &[], &Default::default()).is_err());
     }
 
     #[test]
@@ -1940,7 +1944,7 @@ mod tests {
     }
 
     #[test]
-    fn dated_launches_use_one_clock_and_replay_saved_arguments() {
+    fn dated_launches_use_official_filters_and_replay_saved_arguments() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("config.toml"), r#"
 [vars]
@@ -1958,20 +1962,41 @@ args = ['{{ vars.junk_path }}/{{ now() | date(format="%Y") }}/{{ now() | date(fo
 [[apps]]
 name = "Clock"
 path = "todoke"
-args = ['{{ now() }}', '{{ now(utc=true) }}', '{{ now(timestamp=true) | date(format="%H%M%S") }}']
+args = ['{{ now() | date(format="%Y-%m-%d") }}']
 completion_command = "docker ps --format '{{.Names}}'"
+[[apps]]
+name = "Google"
+path = "https://www.google.com/search?q={{ args | urlencode }}"
+[[apps]]
+name = "Docker"
+path = "docker"
+args = ['--format={{.Names | printf "%s"}}']
 "#).unwrap();
         let (config, warnings) = crate::config::load_config_from_dir(dir.path());
         assert!(warnings.is_empty(), "{warnings:?}");
-        let before = chrono::DateTime::parse_from_rfc3339("2026-12-09T23:59:59+09:00").unwrap();
-        let after = chrono::DateTime::parse_from_rfc3339("2026-12-10T00:00:00+09:00").unwrap();
+        // The production engine always uses the official now() function. Only
+        // this test substitutes its return value to exercise midnight reliably.
+        let fixed_engine = |instant: &'static str| {
+            let mut engine = Engine::new();
+            engine.register_function("now", move |_: teravars::Kwargs, _: &teravars::State| {
+                instant.to_string()
+            });
+            engine
+        };
+        let before = || fixed_engine("2026-12-09T23:59:59+00:00");
+        let after = || fixed_engine("2026-12-10T00:00:00+00:00");
         let memo = launch_item_from_entry(&config.apps[0]);
         let junk = launch_item_from_entry(&config.apps[1]);
         let clock = launch_item_from_entry(&config.apps[2]);
         let extra = strings(&["hogehoge"]);
-        let first = PreparedLaunch::at(&memo, &extra, &config.vars, before).unwrap();
+        let first = PreparedLaunch::from_resolved(
+            &memo,
+            resolve_launch_with_engine(&memo, &extra, &config.vars, before()).unwrap(),
+        );
         assert_eq!(first.item.args, ["~/.memolist/2026-12-09-hogehoge.md"]);
-        let plan = launch_plan(&first.item);
+        let mut executable_fixture = first.item.clone();
+        executable_fixture.path = tool();
+        let plan = launch_plan(&executable_fixture);
         #[cfg(any(target_os = "macos", windows))]
         let LaunchPlan::Spawn(cmd) = plan
         else {
@@ -1986,42 +2011,87 @@ completion_command = "docker ps --format '{{.Names}}'"
             ))]
         );
         assert_eq!(
-            resolve_launch_at(&memo, &extra, &config.vars, after)
+            resolve_launch_with_engine(&memo, &extra, &config.vars, after())
                 .unwrap()
                 .args,
             ["~/.memolist/2026-12-10-hogehoge.md"]
         );
         assert_eq!(
-            resolve_launch_at(&junk, &strings(&["txt"]), &config.vars, before)
+            resolve_launch_with_engine(&junk, &strings(&["txt"]), &config.vars, before())
                 .unwrap()
                 .args,
             ["~/junk/2026/12/2026-12-09-235959.txt"]
         );
         assert_eq!(
-            resolve_launch_at(&junk, &strings(&["txt"]), &config.vars, after)
+            resolve_launch_with_engine(&junk, &strings(&["txt"]), &config.vars, after())
                 .unwrap()
                 .args,
             ["~/junk/2026/12/2026-12-10-000000.txt"]
         );
+        assert_eq!(clock.args, [r#"{{ now() | date(format="%Y-%m-%d") }}"#]);
         assert_eq!(
-            resolve_launch_at(&clock, &[], &config.vars, before)
+            resolve_launch_with_engine(&clock, &[], &config.vars, before())
                 .unwrap()
                 .args,
-            [
-                "2026-12-09T23:59:59+09:00",
-                "2026-12-09T14:59:59+00:00",
-                "145959"
-            ]
+            ["2026-12-09"]
         );
         assert_eq!(
-            resolve_launch_at(&clock, &[], &config.vars, after)
+            resolve_launch_with_engine(&clock, &[], &config.vars, after())
                 .unwrap()
                 .args,
-            [
-                "2026-12-10T00:00:00+09:00",
-                "2026-12-09T15:00:00+00:00",
-                "150000"
-            ]
+            ["2026-12-10"]
+        );
+        let live = resolve_launch(&clock, &[], &config.vars).unwrap();
+        let date = &live.args[0];
+        assert_eq!(date.len(), 10);
+        assert!(date.bytes().enumerate().all(|(i, b)| if i == 4 || i == 7 {
+            b == b'-'
+        } else {
+            b.is_ascii_digit()
+        }));
+        let google = launch_item_from_entry(&config.apps[3]);
+        let query = strings(&["a b&c+#?=%/日本語"]);
+        let resolved = resolve_launch(&google, &query, &config.vars).unwrap();
+        assert_eq!(
+            resolved.path,
+            "https://www.google.com/search?q=a%20b%26c%2B%23%3F%3D%25/%E6%97%A5%E6%9C%AC%E8%AA%9E"
+        );
+        assert!(resolved.args.is_empty());
+        assert!(resolved.path_consumes_args);
+        let mut url_history = crate::history::History::default();
+        PreparedLaunch::dispatch_and_record(
+            &google,
+            &query,
+            &config.vars,
+            |item| {
+                assert_eq!(item.path, resolved.path);
+                assert!(item.args.is_empty());
+                Ok(())
+            },
+            |record| {
+                let HistoryRecord::Args { key, args, launch } = record else {
+                    panic!("expected URL history")
+                };
+                assert_eq!(args, query);
+                url_history.entries.push(crate::history::HistoryEntry {
+                    key: key.to_string(),
+                    args: Some(args.to_vec()),
+                    launch,
+                    count: 1,
+                    last_used: 1,
+                });
+            },
+        )
+        .unwrap();
+        let replay = history_items_from(&config, &url_history);
+        assert_eq!(
+            resolve_launch(&replay[0], &[], &config.vars).unwrap().path,
+            resolved.path
+        );
+        let docker = launch_item_from_entry(&config.apps[4]);
+        assert_eq!(
+            resolve_launch(&docker, &[], &config.vars).unwrap().args,
+            [r#"--format={{.Names | printf "%s"}}"#]
         );
         assert_eq!(
             clock.completion_command.as_deref(),
@@ -2045,23 +2115,40 @@ completion_command = "docker ps --format '{{.Names}}'"
         };
         let replay = history_items_from(&config, &history);
         assert_eq!(
-            resolve_launch_at(&replay[0], &[], &config.vars, after)
+            resolve_launch_with_engine(&replay[0], &[], &config.vars, after())
                 .unwrap()
                 .args,
             first.item.args
         );
-        for (invalid, reason) in [
-            (r#"{{ now() | date(format="%Q") }}"#, "Invalid date format"),
-            ("{{ now(bogus=true) }}", "Unsupported date/time option"),
-            ("{{ vars.missing }}", "missing"),
+        for invalid in [
+            r#"{{ now() | date(format="%Y", locale="en") }}"#,
+            r#"{{ now(timezone="Invalid/Zone") }}"#,
+            "{{ vars.missing }}",
         ] {
             let item = launch_fixture(&tool(), &[invalid], None);
-            let error = PreparedLaunch::at(&item, &extra, &config.vars, before)
-                .err()
-                .unwrap();
+            let error = PreparedLaunch::dispatch_and_record(
+                &item,
+                &extra,
+                &config.vars,
+                |_| panic!("invalid template must not dispatch"),
+                |_| panic!("invalid template must not write history"),
+            )
+            .unwrap_err();
             assert!(error.contains("test: args template"), "{error}");
-            assert!(error.contains(reason), "{error}");
         }
+        let missing = launch_fixture(
+            &dir.path().join("not-installed.exe").to_string_lossy(),
+            &["{{ args }}"],
+            None,
+        );
+        assert!(PreparedLaunch::dispatch_and_record(
+            &missing,
+            &extra,
+            &config.vars,
+            super::launch,
+            |_| panic!("failed dispatch must not write history")
+        )
+        .is_err());
     }
 
     #[test]

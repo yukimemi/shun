@@ -273,7 +273,7 @@ hotkey_mode = "toggle"    # "launch" (default) | "activate" | "toggle"
 # Search Google (Tab → type query → Enter)
 [[apps]]
 name = "Google"
-path = "https://www.google.com/search?q={{ args | replace(from=' ', to='%20') }}"
+path = "https://www.google.com/search?q={{ args | urlencode }}"
 
 # docker exec with container name completion
 [[apps]]
@@ -576,11 +576,11 @@ You can use native [Tera 2](https://tera.netlify.app/docs/) template syntax in `
 | `{{ file_ext }}` | Extension only (e.g. `xlsx`) |
 | `{{ file_dir }}` | Parent directory path |
 
-**Useful Tera 2 expressions** (native built-ins plus shun's launch-time `now()` and `date`):
+**Useful Tera 2 expressions** (native built-ins plus official `date` and `urlencode` helpers via teravars):
 
 | Expression | Result |
 |---|---|
-| `{{ args \| replace(from=" ", to="%20") }}` | Spaces → `%20` (there is no `urlencode` filter in Tera 2; other reserved characters are not escaped) |
+| `{{ args \| urlencode }}` | Percent-encode spaces, reserved characters and Unicode (preserves `/`; use `urlencode_strict` to encode it too) |
 | `{{ args_list[0] }}` | First extra argument (bracket indexing; `args_list.0` is no longer accepted) |
 | `{{ args_list[1] \| default(value="HEAD") }}` | Second extra argument, or a fallback when it was not given |
 | `{{ env.VAR \| default(value="fallback") }}` | Environment variable with a fallback |
@@ -592,14 +592,14 @@ You can use native [Tera 2](https://tera.netlify.app/docs/) template syntax in `
 | Tera 1 (v5) | v6 |
 |---|---|
 | `{{ args_list.0 }}` | `{{ args_list[0] }}` |
-| `{{ args \| urlencode }}` | `{{ args \| replace(from=" ", to="%20") }}` (spaces only) |
+| `{{ args \| urlencode }}` | Same syntax, restored in v6.0.1 |
 | `{{ now() \| date(format="%Y%m%d") }}` | Same syntax, restored in v6.0.1 for launch templates |
 | `{{ get_env(name="VAR", default="x") }}` | `{{ env.VAR \| default(value="x") }}` |
 | `{{ value \| as_str }}` | `{{ value \| str }}` |
 
-An undefined variable or out-of-range index is an error unless you add `| default(...)`. Invalid launch templates report an error instead of launching or adding a history entry. Non-launch fields retain unresolved strings (for example Go-style `docker ps --format '{{.Names}}'` in `completion_command`).
+An undefined variable or out-of-range index is an error unless you add `| default(...)`. Unknown filters/functions and launch rendering failures report an error instead of launching or adding a history entry. Arguments that cannot be parsed as Tera syntax are preserved as foreign literal text (for example Go formatting arguments); non-launch fields retain unresolved strings as before.
 
-`now()` captures local time at launch, not at configuration load; all calls during one launch use the same instant. Use `now(utc=true)` for UTC or `now(timestamp=true)` for Unix seconds. `date(format="…")` accepts strftime formats (default `%Y-%m-%d`); `timezone` and `locale` options are not supported. History replay keeps the previously rendered arguments.
+`now()` is evaluated at launch, not at configuration load. The official helper defaults to UTC; use `now(timezone="Asia/Tokyo")` or another IANA timezone for local dates. `date(format="…")` accepts strftime formats (default `%Y-%m-%d`) and optional `timezone` and `locale` arguments (locale uses UTS-35 patterns). History replay keeps previously rendered arguments.
 
 At launch, extra arguments are consumed by the template when `path` or any `args` entry references `args` or `args_list` (in `{{ }}` or in `{% if %}`/`{% for %}`, also indirectly through a `[vars]` entry that expands to such a reference). Otherwise they are appended to `args` as separate arguments. A `workdir` template never consumes them. Words like `"args"` in plain text, string literals, or `vars.args` are not references.
 
@@ -608,7 +608,7 @@ At launch, extra arguments are consumed by the template when `path` or any `args
 ```toml
 [[apps]]
 name = "Google"
-path = "https://www.google.com/search?q={{ args | replace(from=' ', to='%20') }}"
+path = "https://www.google.com/search?q={{ args | urlencode }}"
 ```
 Open shun → `goo` → `Tab` → `rust borrow checker` → `Enter` → opens the search. Query is saved to history.
 
