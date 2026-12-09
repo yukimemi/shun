@@ -40,7 +40,7 @@ teravars = { version = "0.13.0", default-features = false, features = ["merge"] 
 webview2-com = "0.39"
 windows-core = "0.62"
 # Used by app_window.rs to activate/toggle app windows (EnumWindows, SetForegroundWindow, ...)
-windows = { version = "0.62", features = [
+windows = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_UI_WindowsAndMessaging",
     "Win32_System_Threading",
