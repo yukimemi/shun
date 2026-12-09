@@ -1016,6 +1016,9 @@
       await invoke("launch_item", { item, extraArgs: extraArgsList });
     } catch (e) {
       console.error("launch failed:", e);
+      resetToSearch();
+      query = `Launch failed: ${e}`;
+      return;
     }
     // reset → tick で描画確定 → hide の順にすることで
     // WebView2 が正しいサイズ・状態で描画キャッシュを持ったまま隠れる

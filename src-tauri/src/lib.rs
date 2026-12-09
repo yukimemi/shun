@@ -289,13 +289,27 @@ fn extract_template_base_path(
         return None;
     }
     let ctx = apps::build_template_context(&[], vars, None);
-    let rendered = apps::render_template(prefix, &ctx);
+    let rendered = apps::render_template(prefix, &ctx).ok()?;
     let rendered = rendered.replace('\\', "/");
     if !rendered.ends_with('/') {
         Some(format!("{}/", rendered))
     } else {
         Some(rendered)
     }
+}
+
+#[cfg(test)]
+#[test]
+fn completion_prefix_renders_dates_and_rejects_failed_templates() {
+    let vars = std::collections::HashMap::new();
+    let args = vec![r#"~/junk/{{ "2026-12-09" | date(format="%Y/%m") }}/{{ args }}"#.to_string()];
+    assert_eq!(
+        extract_template_base_path(&args, &vars).as_deref(),
+        Some("~/junk/2026/12/")
+    );
+    let invalid =
+        vec![r#"~/junk/{{ now() | date(format="%Y", locale="en") }}/{{ args }}"#.to_string()];
+    assert_eq!(extract_template_base_path(&invalid, &vars), None);
 }
 
 #[tauri::command]
@@ -319,35 +333,29 @@ fn launch_item(
         (vars, max)
     };
 
-    let (prepared, path_consumes_args) = apps::resolved_item(&item, &extra, &vars);
-
-    // history 記録
-    if !extra.is_empty() && item.history_key.is_none() {
-        // args ありで新規実行: combined key のみ記録（base は last_args だけ更新）
-        // base も同時に record すると同じ秒になり recent_first の tiebreaker で base が勝ってしまうため
-        // Path templates need their original input for history replay.
-        let history_args = if path_consumes_args {
-            &extra
-        } else {
-            &prepared.args
-        };
-        // Config アイテムは name をキーに記録する（同じ exe を使う別エントリと区別するため）
-        let record_key = item.history_lookup_key();
-        let launch = path_consumes_args.then(|| history::HistoryLaunch {
-            args: prepared.args.clone(),
-            workdir: prepared.workdir.clone(),
-        });
-        history::record_args(record_key, history_args, launch, history_max_items);
-    } else {
-        // args なし or History アイテムの再実行: そのままのキーで記録
-        // Config アイテムは name をキーにする（同じ exe を共有する別アプリを区別するため）
-        let record_key = item.history_lookup_key();
-        history::record(record_key, history_max_items);
-    }
+    apps::PreparedLaunch::dispatch_and_record(
+        &item,
+        &extra,
+        &vars,
+        |prepared| dispatch_launch(prepared, &item, &extra),
+        |record| match record {
+            apps::HistoryRecord::Base(key) => history::record(key, history_max_items),
+            apps::HistoryRecord::Args { key, args, launch } => {
+                history::record_args(key, args, launch, history_max_items)
+            }
+        },
+    )?;
 
     // 起動後にキャッシュを更新（次回表示時に history items が反映される）
     refresh_cache_bg(Arc::clone(state.inner()));
+    Ok(())
+}
 
+fn dispatch_launch(
+    prepared: &apps::LaunchItem,
+    item: &apps::LaunchItem,
+    extra: &[String],
+) -> Result<(), String> {
     let path = &prepared.path;
     if apps::is_url(path) {
         // The Rust opener API uses OS handlers directly; URL scopes only apply to IPC calls.
@@ -372,7 +380,7 @@ fn launch_item(
         let expanded = expanded.replace('/', "\\");
         crate::opener::open_path(expanded)
     } else {
-        apps::launch(&prepared)
+        apps::launch(prepared)
     }
 }
 

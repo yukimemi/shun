@@ -170,8 +170,9 @@ Add per-repo extras (e.g. `cargo fetch`, `npm install`) by extending
   `apps::resolve_launch`, which uses Tera's `get_template_variables` (not text scanning) to decide
   whether `path`/`args` consumed the extra args. `launch_with_extra` and the history/URL paths in
   `lib.rs::launch_item` all go through it; `apps::launch_plan` exposes the final `Command`.
-- Templates are native Tera 2: no `urlencode`, `now()`, `date`, `get_env` or `args_list.0`; use
-  bracket indexing and documented built-ins only. Do not add Tera 1 compatibility adapters.
+- Templates are native Tera 2 with official date and urlencode helpers enabled through
+  teravars; no direct template-engine or date dependency. `now` is explicitly deferred at
+  config load. Launch resolution is fallible, and history is recorded only after dispatch succeeds.
 
 ### Item sources
 - `ItemSource::Apps` — `[[apps]]` entries in config.toml
