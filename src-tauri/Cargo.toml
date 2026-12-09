@@ -32,7 +32,7 @@ nucleo-matcher = "0.3"
 rustmigemo = { git = "https://github.com/yukimemi/rustmigemo", rev = "36a17c4f3e945fdfd7ffc421468f4f90bc50251e" }
 regex = "1"
 parking_lot = "0.13"
-teravars = { version = "0.9.0", default-features = false, features = ["merge"] }
+teravars = { version = "0.13.0", default-features = false, features = ["merge"] }
 
 
 [target.'cfg(windows)'.dependencies]
