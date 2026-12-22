@@ -1,16 +1,16 @@
 {
   "repository": "yukimemi/shun",
-  "source_sha": "849bf7dbeaa86e065a45eef03969f382050eec94",
-  "run_id": 50957290346,
+  "source_sha": "3325ef64fef641c28a2561c0b457f095bf5f70ca",
+  "run_id": 51063143074,
   "run_attempt": 1,
-  "gif_sha256": "17ab75c405febb30e6e86f8cdc614cd3cf05ae342ffc03481f6a5d7b55c5fc1e",
-  "gif_bytes": 146732,
+  "gif_sha256": "aff0a27fd35f4fdb9d614de0e8edb35ed6cd2508adf6e2ffd3d34f33b63d363c",
+  "gif_bytes": 145522,
   "width": 720,
   "height": 420,
-  "frames": 574,
-  "duration_seconds": 57.4,
-  "gif_artifact_id": 17504569979,
-  "gif_artifact_digest": "fc68790b17cde97e2e48d1f8677eacbfe3dd78eca97b8e100d0775bfe2301f9f",
-  "review_artifact_id": 17505103301,
-  "review_artifact_digest": "7db10d3f2991e9d1be5d3e9e920f198b4c18a344df06415154b91d1fdf2d33ab"
+  "frames": 572,
+  "duration_seconds": 57.2,
+  "gif_artifact_id": 17547534836,
+  "gif_artifact_digest": "3566da1d524ef5b438519c582393b79a399856c48f91d7d102c6dfba16ac3ffb",
+  "review_artifact_id": 17550335217,
+  "review_artifact_digest": "1e221c3cb624e2719bfa630c02156e0523d5324f0d265298913f190691a9ecf9"
 }
