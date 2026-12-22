@@ -1,4 +1,4 @@
-FROM node:24-bookworm AS build
+FROM node:26-bookworm AS build
 RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential curl git libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libssl-dev pkg-config patchelf \
     && rm -rf /var/lib/apt/lists/*
