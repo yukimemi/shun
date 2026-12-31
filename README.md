@@ -21,7 +21,7 @@
 </div>
 
 <!-- demo-provenance:start -->
-The demo is recorded automatically from the native launcher at commit [`3ec1aa6`](https://github.com/yukimemi/shun/commit/3ec1aa6bdfd79494bb0b539309853f73ce0a7783) ([recording run](https://github.com/yukimemi/shun/actions/runs/52795409094); checksums in [`docs/demo/provenance.json`](docs/demo/provenance.json)). To record it yourself, see [reproducing the demo](tools/demo/README.md).
+The demo is recorded automatically from the native launcher at commit [`d70aa8d`](https://github.com/yukimemi/shun/commit/d70aa8db2dbb53405548a1c7d8a45923d8e1a5c0) ([recording run](https://github.com/yukimemi/shun/actions/runs/52876193025); checksums in [`docs/demo/provenance.json`](docs/demo/provenance.json)). To record it yourself, see [reproducing the demo](tools/demo/README.md).
 <!-- demo-provenance:end -->
 
 ## Features
