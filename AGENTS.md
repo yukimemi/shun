@@ -38,7 +38,7 @@ src-tauri/
 
 ```bash
 cargo make setup     # one-time on clone: pre-push hook + APM install
-cargo make check     # fmt + clippy + Rust tests + frontend tests
+cargo make check     # fmt + clippy + Rust tests + frontend check + frontend tests
 cargo make fmt       # apply rustfmt
 cargo make tauri-dev # npm run tauri dev (shortcut)
 
