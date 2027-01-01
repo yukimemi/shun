@@ -6,6 +6,7 @@
  */
 
 // shun プリセット → Shiki テーマ名。bundledThemes に存在するものだけ使い、ないものは fallback。
+/** @type {Record<string, string>} */
 const PRESET_TO_SHIKI_THEME = {
   'catppuccin-mocha':  'catppuccin-mocha',
   'catppuccin-latte':  'catppuccin-latte',
@@ -19,12 +20,14 @@ const PRESET_TO_SHIKI_THEME = {
 
 const FALLBACK_THEME = 'catppuccin-mocha';
 
+/** @param {string} preset */
 export async function shikiTheme(preset) {
   const { bundledThemes } = await import('shiki');
   const candidate = PRESET_TO_SHIKI_THEME[preset] ?? FALLBACK_THEME;
   return candidate in bundledThemes ? candidate : FALLBACK_THEME;
 }
 
+/** @type {Record<string, string>} */
 const EXT_TO_LANG = {
   js: 'javascript', mjs: 'javascript', cjs: 'javascript',
   ts: 'typescript', mts: 'typescript', cts: 'typescript',
@@ -60,6 +63,7 @@ const EXT_TO_LANG = {
 // 重複排除した言語リスト
 const BUNDLED_LANGS = [...new Set(Object.values(EXT_TO_LANG))];
 
+/** @param {string} path */
 function extOf(path) {
   const base = path.replace(/\\/g, '/').split('/').pop() ?? '';
   const lower = base.toLowerCase();
@@ -72,6 +76,10 @@ function extOf(path) {
 const CACHE_MAX = 100;
 const cache = new Map();
 
+/**
+ * @param {string} key
+ * @param {string} html
+ */
 function cacheSet(key, html) {
   if (cache.size >= CACHE_MAX) {
     cache.delete(cache.keys().next().value);
@@ -80,6 +88,7 @@ function cacheSet(key, html) {
 }
 
 // Shiki highlighter シングルトン（初回プレビュー時に遅延初期化）
+/** @type {Promise<import("shiki").Highlighter> | null} */
 let _highlighterPromise = null;
 
 async function getHighlighter() {
@@ -98,6 +107,9 @@ async function getHighlighter() {
 /**
  * ファイルをハイライト。
  * - 言語不明 / エラー時は null（呼び出し側でプレーンテキストにフォールバック）
+ * @param {string} path
+ * @param {string} content
+ * @param {string} theme
  */
 export async function highlight(path, content, theme) {
   const lang = EXT_TO_LANG[extOf(path)];

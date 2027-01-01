@@ -1,3 +1,4 @@
+/** @type {Record<string, Record<string, string>>} */
 export const THEMES = {
   "catppuccin-mocha": {
     "--color-bg":      "#1e1e2e",
@@ -100,6 +101,7 @@ const COLOR_MAP = {
 /**
  * Applies theme CSS variables to document.documentElement.
  * Returns the resolved preset name.
+ * @param {import("./types.js").ThemeConfig | null | undefined} themeConfig
  */
 export function applyThemeCssVars(themeConfig) {
   const preset = themeConfig?.preset || "catppuccin-mocha";
@@ -109,7 +111,8 @@ export function applyThemeCssVars(themeConfig) {
     root.style.setProperty(key, val);
   }
   for (const [field, cssVar] of Object.entries(COLOR_MAP)) {
-    if (themeConfig?.[field]) root.style.setProperty(cssVar, themeConfig[field]);
+    const color = themeConfig?.[field];
+    if (color) root.style.setProperty(cssVar, color);
   }
   return preset;
 }
