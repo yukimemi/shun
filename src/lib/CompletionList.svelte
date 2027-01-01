@@ -15,11 +15,12 @@
   <div class="results">
     {#each visible as comp, i}
       {const globalIdx = $derived(winStart + i)}
-      <!-- Keys are handled by <svelte:window> in +page.svelte. -->
+      <!-- Keys go to <svelte:window> in +page.svelte, so a press must not move focus off the input. -->
       <!-- svelte-ignore a11y_click_events_have_key_events -->
       <div
         class={["item", { selected: globalIdx === completionIndex }]}
         onmouseenter={() => onselectcompletion(globalIdx)}
+        onmousedown={(e) => e.preventDefault()}
         onclick={() => { onselectcompletion(globalIdx); onapplycompletion(); }}
         role="option"
         tabindex="-1"
@@ -56,9 +57,6 @@
   }
 
   .item.selected { background: var(--color-surface, #313244); }
-
-  /* A click focuses the row; .selected already marks the current one. */
-  .item:focus { outline: none; }
 
   .item-name {
     font-size: var(--font-size, 14px);

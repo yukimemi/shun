@@ -16,11 +16,12 @@
 {#if !slashResult && filteredSlash.length > 0}
   <div class="results">
     {#each filteredSlash as cmd, i}
-      <!-- Keys are handled by <svelte:window> in +page.svelte. -->
+      <!-- Keys go to <svelte:window> in +page.svelte, so a press must not move focus off the input. -->
       <!-- svelte-ignore a11y_click_events_have_key_events -->
       <div
         class={["item", { selected: i === selectedIndex }]}
         onmouseenter={() => (selectedIndex = i)}
+        onmousedown={(e) => e.preventDefault()}
         onclick={() => onrunslash(cmd)}
         role="option"
         tabindex="-1"
@@ -37,11 +38,12 @@
   <div class="results">
     {#each visible as item, i}
       {const globalIdx = $derived(winStart + i)}
-      <!-- Keys are handled by <svelte:window> in +page.svelte. -->
+      <!-- Keys go to <svelte:window> in +page.svelte, so a press must not move focus off the input. -->
       <!-- svelte-ignore a11y_click_events_have_key_events -->
       <div
         class={["item", { selected: globalIdx === selectedIndex, "warning-item": item.source === "Warning" }]}
         onmouseenter={() => (selectedIndex = globalIdx)}
+        onmousedown={(e) => e.preventDefault()}
         onclick={() => item.source === "Warning" ? onopenconfig(item.path) : onlaunch(item)}
         role="option"
         tabindex="-1"
@@ -87,9 +89,6 @@
   }
 
   .item.selected { background: var(--color-surface, #313244); }
-
-  /* A click focuses the row; .selected already marks the current one. */
-  .item:focus { outline: none; }
 
   .item-name {
     font-size: var(--font-size, 14px);
