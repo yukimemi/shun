@@ -1,3 +1,7 @@
+[env]
+# On Windows npm is a .cmd script, which cargo-make only finds by its full name.
+NPM = { source = "${CARGO_MAKE_RUST_TARGET_OS}", default_value = "npm", mapping = { "windows" = "npm.cmd" } }
+
 [tasks.default]
 alias = "check"
 
@@ -46,12 +50,12 @@ args = ["test", "--locked"]
 
 [tasks.check-frontend]
 description = "Type-check the frontend (svelte-check)"
-command = "npm"
+command = "${NPM}"
 args = ["run", "check"]
 
 [tasks.test-frontend]
 description = "Frontend tests (Vitest)"
-command = "npm"
+command = "${NPM}"
 args = ["test"]
 
 [tasks.lock-check]
@@ -62,12 +66,12 @@ args = ["check", "--locked", "--all-targets"]
 
 [tasks.tauri-dev]
 description = "Launch the Tauri app in dev mode"
-command = "npm"
+command = "${NPM}"
 args = ["run", "tauri", "dev"]
 
 [tasks.tauri-build]
 description = "Production Tauri build"
-command = "npm"
+command = "${NPM}"
 args = ["run", "tauri", "build"]
 
 [tasks.hook-install]
