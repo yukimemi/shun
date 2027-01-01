@@ -1,11 +1,15 @@
 /**
  * Pure utility functions extracted from +page.svelte for testability.
  * These functions have no Tauri or Svelte dependencies.
+ *
+ * @typedef {import("./types.js").LaunchItem} LaunchItem
+ * @typedef {import("./types.js").ConfigWarning} ConfigWarning
  */
 
 /**
  * Returns the index of the first space, slash, or backslash in s, or -1 if none exists.
  * Used by acceptWord() to advance one segment at a time.
+ * @param {string} s
  */
 export function firstSepIdx(s) {
   return s.search(/[ /\\]/);
@@ -14,6 +18,7 @@ export function firstSepIdx(s) {
 /**
  * Returns true if the query looks like a filesystem path.
  * Matches: ~, ~/..., ~\..., /..., C:/..., C:\..., \\server\share (UNC)
+ * @param {string} q
  */
 export function isPathQuery(q) {
   return (
@@ -33,6 +38,8 @@ export function isPathQuery(q) {
 /**
  * Returns true if all characters of query appear in target in order (fuzzy match).
  * Case-insensitive. Empty query always matches.
+ * @param {string} query
+ * @param {string} target
  */
 export function fuzzyMatch(query, target) {
   if (!query) return true;
@@ -52,6 +59,9 @@ export function fuzzyMatch(query, target) {
  *   2. The argItem has at least one template arg (contains "{{")
  * In this case the candidate is already fully rendered, so we should
  * launch with args=[] to avoid double-rendering through the template.
+ * @param {string} candidate
+ * @param {string[]} historyArgs
+ * @param {Partial<LaunchItem> | null | undefined} argItem
  */
 export function shouldBypassTemplate(candidate, historyArgs, argItem) {
   const isHistoryEntry = historyArgs.includes(candidate);
@@ -89,6 +99,8 @@ export function nextSearchMode(current, modes) {
 
 /**
  * Returns a synthetic Path item for filesystem path queries.
+ * @param {string} p
+ * @returns {LaunchItem}
  */
 export function makePathItem(p) {
   return { name: p, path: p, args: [], workdir: null,
@@ -97,6 +109,7 @@ export function makePathItem(p) {
 
 /**
  * Returns true for protocol URLs, excluding drive paths and Windows shell folders.
+ * @param {string} q
  */
 export function isUrlQuery(q) {
   return /^[a-z][a-z0-9+.-]+:/i.test(q) && !/^shell:/i.test(q) && !/\p{White_Space}/u.test(q);
@@ -104,6 +117,8 @@ export function isUrlQuery(q) {
 
 /**
  * Returns a synthetic Url item for protocol URL queries.
+ * @param {string} u
+ * @returns {LaunchItem}
  */
 export function makeUrlItem(u) {
   return { name: u, path: u, args: [], workdir: null,
@@ -112,6 +127,9 @@ export function makeUrlItem(u) {
 
 /**
  * Returns a synthetic Warning item shown when a config file has parse errors.
+ * @param {string} file
+ * @param {string} error
+ * @returns {LaunchItem}
  */
 export function makeWarningItem(file, error) {
   return { name: file, path: file, args: [], workdir: null, source: "Warning",
@@ -122,6 +140,7 @@ export function makeWarningItem(file, error) {
  * Returns true if the item can accept extra args (i.e. Tab enters args mode).
  * Url, History, and Warning items cannot have args.
  * Path items can have args (e.g. executables discovered via scan_dirs).
+ * @param {{ source?: string } | null | undefined} item
  */
 export function canHaveArgs(item) {
   return item?.source !== "Url" &&
@@ -134,8 +153,10 @@ const MODIFIER_NAMES = ["Ctrl", "Control", "Alt", "Shift", "Meta", "Cmd", "Super
 /**
  * Validates a keybindings object and returns an array of [file, message] warning pairs.
  * Detects missing keys, concatenated modifiers (e.g. "Ctrlp"), and unknown modifiers.
+ * @param {Record<string, string | null | undefined>} kb
  */
 export function validateKeybindings(kb) {
+  /** @type {ConfigWarning[]} */
   const warnings = [];
   for (const [name, binding] of Object.entries(kb)) {
     if (!binding) continue;
@@ -170,6 +191,7 @@ export function validateKeybindings(kb) {
  * Normalizes a raw config file name to the canonical "config.*.toml" form.
  * Examples: "hoge" → "config.hoge.toml", "hoge.toml" → "config.hoge.toml",
  *           "config.hoge.toml" → "config.hoge.toml", "config.toml" → "config.toml"
+ * @param {string} raw
  */
 export function normalizeConfigFileName(raw) {
   let name = raw;
@@ -186,7 +208,7 @@ export function normalizeConfigFileName(raw) {
  * @param {string} query
  * @param {string} target
  * @param {string} completionMode - "fuzzy" | "exact" | "migemo"
- * @param {object|null} migemoInstance - jsmigemo Migemo instance, or null
+ * @param {{ query(q: string): string }|null} migemoInstance - jsmigemo Migemo instance, or null
  */
 export function completionMatches(query, target, completionMode, migemoInstance = null) {
   if (!query) return true;
@@ -214,6 +236,8 @@ export function isImeKeydown(e) {
 /**
  * Returns true if the KeyboardEvent matches the binding string.
  * Binding format: "Ctrl+f", "Alt+Space", "Enter", "Ctrl+Shift+P", etc.
+ * @param {Pick<KeyboardEvent, "key" | "ctrlKey" | "altKey" | "shiftKey" | "metaKey">} e
+ * @param {string} binding
  */
 export function matchKey(e, binding) {
   const parts = binding.split("+");

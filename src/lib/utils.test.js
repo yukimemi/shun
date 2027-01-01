@@ -142,6 +142,7 @@ describe("isPathQuery", () => {
 
 // --- matchKey ---
 
+/** @param {string} key */
 function evt(key, { ctrlKey = false, altKey = false, shiftKey = false, metaKey = false } = {}) {
   return { key, ctrlKey, altKey, shiftKey, metaKey };
 }
@@ -660,7 +661,7 @@ describe("completionMatches", () => {
   });
 
   it("migemo mode with valid instance uses regex", () => {
-    const mockMigemo = { query: (q) => q }; // passthrough: query = regex pattern
+    const mockMigemo = { query: (/** @type {string} */ q) => q }; // passthrough: query = regex pattern
     expect(completionMatches("rust", "rust-notes.md", "migemo", mockMigemo)).toBe(true);
     expect(completionMatches("^rust$", "rust", "migemo", mockMigemo)).toBe(true);
     expect(completionMatches("^rust$", "not-rust-here", "migemo", mockMigemo)).toBe(false);

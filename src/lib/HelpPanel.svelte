@@ -1,7 +1,7 @@
 <script>
   let { keybindings, currentPreset, uiSearchMode, uiSortOrder } = $props();
 
-  const modeLabel = (m) =>
+  const modeLabel = (/** @type {string} */ m) =>
     m === "fuzzy" ? "≋" : m === "exact" ? "―" : m === "migemo" ? "あ" :
     m === "fuzzy_migemo" ? "≋あ" : "―あ";
 </script>

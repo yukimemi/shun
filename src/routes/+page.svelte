@@ -16,8 +16,16 @@
   import CompletionList from "#lib/CompletionList.svelte";
   import { THEME_PRESETS, applyThemeCssVars } from "#lib/themes.js";
 
+  /**
+   * @typedef {import("#lib/types.js").LaunchItem} LaunchItem
+   * @typedef {import("#lib/types.js").SlashCommand} SlashCommand
+   * @typedef {import("#lib/types.js").CompleteResult} CompleteResult
+   * @typedef {import("#lib/types.js").ConfigWarning} ConfigWarning
+   * @typedef {import("#lib/types.js").ThemeConfig} ThemeConfig
+   */
+
   // migemo インスタンス（lazy load）
-  let migemoInstance = $state(null);
+  let migemoInstance = $state(/** @type {import("jsmigemo").Migemo | null} */ (null));
 
   let WINDOW_WIDTH = $state(620);
   let currentWidth = WINDOW_WIDTH; // ユーザーが手動リサイズした幅を追跡（$state 不可: reactive loop になる）
@@ -57,7 +65,7 @@
 
   let appVersion = $state("");
   let updateVersion = $state("");
-  let configWarnings = $state([]);
+  let configWarnings = $state(/** @type {ConfigWarning[]} */ ([]));
   let currentPreset = $state("catppuccin-mocha");
   let uiSearchMode = $state("fuzzy");   // "fuzzy" | "exact" | "migemo" | "fuzzy_migemo" | "exact_migemo"
   let argsModeSearchOverrides = $state(new Map()); // per-item override: item.name → search mode
@@ -66,7 +74,7 @@
 
   // THEME_PRESETS は themes.js から import
   let configFiles = $state(["config.toml"]);
-  let SLASH_COMMANDS = $derived([
+  let SLASH_COMMANDS = $derived(/** @type {SlashCommand[]} */ ([
     { name: "/exit",    description: "Quit app" },
     { name: "/config",  description: "Open config.toml (Tab to pick other files)", completions: configFiles },
     { name: "/history", description: "Open history file" },
@@ -77,7 +85,7 @@
     { name: "/save",    description: "Save setting to config.local.toml (Tab to pick)", completions: ["monitor", "position", "size", "theme", "search_mode", "sort_order"] },
     { name: "/reset",   description: "Reset setting in config.local.toml (Tab to pick)", completions: ["monitor", "position", "size", "theme", "search_mode", "sort_order"] },
     { name: "/help",    description: "Show keybindings & current status" },
-  ]);
+  ]));
 
   // ヘルプパネル表示フラグ
   let helpVisible = $state(false);
@@ -86,9 +94,9 @@
   // プレビュー on/off (モードごと独立)
   let previewArgs = $state(true);
   let previewSearch = $state(false);
-  let previewPanelEl = $state(null);
+  let previewPanelEl = $state(/** @type {HTMLDivElement | null} */ (null));
   let previewContent = $state("");
-  let previewHighlighted = $state(null);
+  let previewHighlighted = $state(/** @type {string | null} */ (null));
   // 個々のアイテムのプレビュー対象パス
   let previewTarget = $derived(() => {
     if (mode === "args" && previewArgs && argItem?.completion === "path") {
@@ -110,25 +118,26 @@
   let mode = $state("search");
   let query = $state("");
   let extraArgs = $state("");
-  let argItem = $state(null);
+  let argItem = $state(/** @type {LaunchItem | null} */ (null));
   // Path アイテムはフルパスをそのまま表示すると長すぎて args 入力欄が潰れるためファイル名のみ表示
   let argDisplayName = $derived(
     argItem?.source === "Path"
       ? (argItem.name.split(/[\\/]/).filter(Boolean).at(-1) ?? argItem.name)
       : (argItem?.name ?? "")
   );
-  let filtered = $state([]);
+  let filtered = $state(/** @type {LaunchItem[]} */ ([]));
   let selectedIndex = $state(0);
+  /** @type {string | null} */
   let _pendingSelectedPath = null; // accept_word 後に選択を復元するための一時保持（$state にしない）
-  let inputEl = $state(null);
-  let argsEl = $state(null);
+  let inputEl = $state(/** @type {HTMLInputElement | null} */ (null));
+  let argsEl = $state(/** @type {HTMLInputElement | null} */ (null));
 
   // ghost text & 補完
   let completionPrefix = $state("");  // Rust が返す prefix (パス以外の部分)
-  let allCompletions = $state([]);    // 全補完候補
+  let allCompletions = $state(/** @type {string[]} */ ([])); // 全補完候補
   let completionIndex = $state(0);   // 選択中インデックス
   let lastArgsGhost = $state("");     // 前回使った args の ghost
-  let historyArgs = $state([]);       // args 履歴（sort_order 順）
+  let historyArgs = $state(/** @type {string[]} */ ([])); // args 履歴（sort_order 順）
 
   // 現在の ghost suffix (args モード用)
   // allCompletions はフル文字列なので extraArgs との差分をそのまま返す
@@ -160,6 +169,10 @@
   let _lastSize = { w: 0, h: 0 };
 
 
+  /**
+   * @param {number} w
+   * @param {number} h
+   */
   function _setSize(w, h) {
     const totalW = previewVisible ? w + PREVIEW_WIDTH : w;
     // プレビュー表示中は高さを max に固定（候補数に関わらずパネルの高さを一定に保つ）
@@ -171,12 +184,14 @@
     win.setSize(new LogicalSize(totalW, totalH));
   }
 
+  /** @param {number} itemCount */
   function resizeForSearch(itemCount) {
     const count = Math.min(itemCount, MAX_ITEMS);
     const h = INPUT_HEIGHT + BORDER_HEIGHT + (count > 0 ? count : 1) * ITEM_HEIGHT + RESULTS_PADDING;
     _setSize(currentWidth, h);
   }
 
+  /** @param {number} completionCount */
   function resizeForArgs(completionCount) {
     const count = Math.min(completionCount, MAX_COMPLETIONS);
     if (count === 0) {
@@ -187,10 +202,12 @@
     }
   }
 
+  /** @param {LaunchItem} newItem */
   function applyArgItem(newItem) {
     argItem = newItem;
   }
 
+  /** @param {LaunchItem[]} newFiltered */
   function restoreOrResetSelection(newFiltered) {
     if (_pendingSelectedPath !== null) {
       const idx = newFiltered.findIndex((i) => i.path === _pendingSelectedPath);
@@ -219,6 +236,7 @@
     if (!skipFocus) setTimeout(() => inputEl?.focus(), 10);
   }
 
+  /** @param {number} idx */
   function selectCompletion(idx) {
     completionIndex = idx;
   }
@@ -276,6 +294,7 @@
     allCompletions = [];
   }
 
+  /** @param {ThemeConfig | null | undefined} themeConfig */
   function applyTheme(themeConfig) {
     currentPreset = applyThemeCssVars(themeConfig);
   }
@@ -397,6 +416,10 @@
 
   // スラッシュコマンドの args mode で Enter/Shift+Enter が押されたときの処理。
   // 対象コマンドなら処理して true を返す。通常アイテムは false を返す。
+  /**
+   * @param {string} cmdName
+   * @param {string} value
+   */
   async function confirmSlashArg(cmdName, value) {
     if (!value) return false;
     if (cmdName === "/config") {
@@ -416,6 +439,7 @@
       return true;
     }
     if (cmdName === "/save") {
+      /** @type {Record<string, string>} */
       const valueMap = {
         theme:       currentPreset,
         search_mode: uiSearchMode,
@@ -461,6 +485,7 @@
     return false;
   }
 
+  /** @param {KeyboardEvent} e */
   async function handleArgsKeydown(e) {
     if (matchKey(e, keybindings.close)) {
       e.preventDefault();
@@ -558,6 +583,7 @@
     }
   }
 
+  /** @param {KeyboardEvent} e */
   async function handleSearchKeydown(e) {
     // 手動入力（1文字の印字可能キー）で pending をキャンセル（race condition 防止）
     if (e.key.length === 1 && !e.ctrlKey && !e.altKey && !e.metaKey) {
@@ -593,7 +619,7 @@
       // スラッシュコマンドで completions を持つもの（/theme 等）→ args mode でリスト補完
       if (filteredSlash.length > 0) {
         const cmd = filteredSlash[selectedIndex] ?? filteredSlash[0];
-        if (cmd.completions?.length > 0) {
+        if (cmd.completions?.length) {
           applyArgItem({ name: cmd.name, path: "", args: [], workdir: null,
                          source: "SlashCmd", completion: "list",
                          completion_list: cmd.completions, completion_command: null });
@@ -721,6 +747,7 @@
     }
   }
 
+  /** @param {KeyboardEvent} e */
   async function onKeydown(e) {
     // Do not preventDefault: conversion and candidate navigation belong to the IME.
     if (isImeKeydown(e)) return;
@@ -821,7 +848,7 @@
       return;
     }
     if (isUrlQuery(query)) {
-      invoke("search_items", { query, searchMode: uiSearchMode, sortOrder: uiSortOrder }).then((results) => {
+      invoke("search_items", { query, searchMode: uiSearchMode, sortOrder: uiSortOrder }).then((/** @type {LaunchItem[]} */ results) => {
         // history 候補を先頭に、入力中の URL が候補にない場合は末尾に追加
         const typed = makeUrlItem(query);
         const hasExact = results.some((r) => r.path === query);
@@ -835,7 +862,7 @@
       Promise.all([
         invoke("complete_path", { input: query, completionType: "path", completionList: [], completionCommand: null, workdir: null }),
         invoke("search_items", { query, searchMode: uiSearchMode, sortOrder: uiSortOrder }),
-      ]).then(([pathResult, searchResults]) => {
+      ]).then((/** @type {[CompleteResult, LaunchItem[]]} */ [pathResult, searchResults]) => {
         const historyItems = searchResults.filter(i => i.source === "Path" || i.source === "History");
         const pathCompletions = pathResult.completions.map(makePathItem);
         const historyPathSet = new Set(historyItems.map(i => i.path));
@@ -849,7 +876,7 @@
     }
     // Read configWarnings synchronously so $effect tracks it as a dependency
     const currentWarnings = configWarnings;
-    invoke("search_items", { query, searchMode: uiSearchMode, sortOrder: uiSortOrder }).then((results) => {
+    invoke("search_items", { query, searchMode: uiSearchMode, sortOrder: uiSortOrder }).then((/** @type {LaunchItem[]} */ results) => {
       const warnItems = !query ? currentWarnings.map(([file, error]) => makeWarningItem(file, error)) : [];
       filtered = [...warnItems, ...results];
       restoreOrResetSelection(filtered);
@@ -909,7 +936,7 @@
       workdir: argItem?.workdir ?? null,
       itemArgs: argItem?.args ?? null,
       completionSearchMode: effectiveSearchMode,
-    }).then((result) => {
+    }).then((/** @type {CompleteResult} */ result) => {
       // Rust 側でフィルタ済み。prefix 一致を上位に並べる
       const stem = input.slice(result.prefix.length).toLowerCase();
       const sorted = stem
@@ -944,14 +971,16 @@
       : []
   );
 
+  /** @param {SlashCommand} cmd */
   async function runSlashCommand(cmd) {
     if (cmd.name === "/save" || cmd.name === "/reset") {
       // Enter on /save or /reset → enter args mode to pick which setting
+      const completions = cmd.completions ?? [];
       applyArgItem({ name: cmd.name, path: "", args: [], workdir: null,
                      source: "SlashCmd", completion: "list",
-                     completion_list: cmd.completions, completion_command: null });
+                     completion_list: completions, completion_command: null });
       extraArgs = "";
-      allCompletions = cmd.completions;
+      allCompletions = completions;
       completionIndex = 0;
       lastArgsGhost = "";
       historyArgs = [];
@@ -1010,6 +1039,10 @@
     }
   }
 
+  /**
+   * @param {LaunchItem} item
+   * @param {string | null} args
+   */
   async function launchItem(item, args) {
     const extraArgsList = args ? args.trim().split(/\s+/).filter(Boolean) : [];
     try {
@@ -1027,6 +1060,7 @@
     win.hide();
   }
 
+  /** @param {HTMLInputElement} el */
   function focusInput(el) {
     el.focus();
   }
@@ -1076,8 +1110,8 @@
           {slashResult}
           {MAX_ITEMS}
           onrunslash={runSlashCommand}
-          onlaunch={(item) => launchItem(item, null)}
-          onopenconfig={(name) => invoke("open_config", { name })}
+          onlaunch={(/** @type {LaunchItem} */ item) => launchItem(item, null)}
+          onopenconfig={(/** @type {string} */ name) => invoke("open_config", { name })}
         />
       {/if}
     {:else}
