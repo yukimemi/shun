@@ -16,12 +16,14 @@
 {#if !slashResult && filteredSlash.length > 0}
   <div class="results">
     {#each filteredSlash as cmd, i}
+      <!-- Keys are handled by <svelte:window> in +page.svelte. -->
+      <!-- svelte-ignore a11y_click_events_have_key_events -->
       <div
-        class="item"
-        class:selected={i === selectedIndex}
+        class={["item", { selected: i === selectedIndex }]}
         onmouseenter={() => (selectedIndex = i)}
         onclick={() => onrunslash(cmd)}
         role="option"
+        tabindex="-1"
         aria-selected={i === selectedIndex}
       >
         <span class="item-name slash-name">{cmd.name}</span>
@@ -30,21 +32,22 @@
     {/each}
   </div>
 {:else if !slashResult && filtered.length > 0}
-  {@const winStart = Math.max(0, Math.min(selectedIndex - Math.floor(MAX_ITEMS / 2), filtered.length - MAX_ITEMS))}
-  {@const visible = filtered.slice(winStart, winStart + MAX_ITEMS)}
+  {const winStart = $derived(Math.max(0, Math.min(selectedIndex - Math.floor(MAX_ITEMS / 2), filtered.length - MAX_ITEMS)))}
+  {const visible = $derived(filtered.slice(winStart, winStart + MAX_ITEMS))}
   <div class="results">
     {#each visible as item, i}
-      {@const globalIdx = winStart + i}
+      {const globalIdx = $derived(winStart + i)}
+      <!-- Keys are handled by <svelte:window> in +page.svelte. -->
+      <!-- svelte-ignore a11y_click_events_have_key_events -->
       <div
-        class="item"
-        class:selected={globalIdx === selectedIndex}
-        class:warning-item={item.source === "Warning"}
+        class={["item", { selected: globalIdx === selectedIndex, "warning-item": item.source === "Warning" }]}
         onmouseenter={() => (selectedIndex = globalIdx)}
         onclick={() => item.source === "Warning" ? onopenconfig(item.path) : onlaunch(item)}
         role="option"
+        tabindex="-1"
         aria-selected={globalIdx === selectedIndex}
       >
-        <span class="item-name" class:scrolling={globalIdx === selectedIndex} data-warning={item.source === "Warning" ? "true" : null}>{item.source === "Warning" ? "⚠ " : ""}{item.name}</span>
+        <span class={["item-name", { scrolling: globalIdx === selectedIndex }]} data-warning={item.source === "Warning" ? "true" : null}>{item.source === "Warning" ? "⚠ " : ""}{item.name}</span>
         <div class="item-right">
           {#if item.source === "Warning"}
             <span class="item-warning-error">{item._warning_error}</span>
@@ -84,6 +87,9 @@
   }
 
   .item.selected { background: var(--color-surface, #313244); }
+
+  /* A click focuses the row; .selected already marks the current one. */
+  .item:focus { outline: none; }
 
   .item-name {
     font-size: var(--font-size, 14px);

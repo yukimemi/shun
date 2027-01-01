@@ -24,6 +24,9 @@ jobs:
       - name: Check Tauri compatibility
         run: node tools/check-tauri-versions.mjs
 
+      - name: Type-check the frontend
+        run: npm run check
+
       - name: Run frontend tests
         run: npm test
 

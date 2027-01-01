@@ -10,20 +10,22 @@
 </script>
 
 {#if allCompletions.length > 0}
-  {@const winStart = Math.max(0, Math.min(completionIndex - Math.floor(MAX_COMPLETIONS / 2), allCompletions.length - MAX_COMPLETIONS))}
-  {@const visible = allCompletions.slice(winStart, winStart + MAX_COMPLETIONS)}
+  {const winStart = $derived(Math.max(0, Math.min(completionIndex - Math.floor(MAX_COMPLETIONS / 2), allCompletions.length - MAX_COMPLETIONS)))}
+  {const visible = $derived(allCompletions.slice(winStart, winStart + MAX_COMPLETIONS))}
   <div class="results">
     {#each visible as comp, i}
-      {@const globalIdx = winStart + i}
+      {const globalIdx = $derived(winStart + i)}
+      <!-- Keys are handled by <svelte:window> in +page.svelte. -->
+      <!-- svelte-ignore a11y_click_events_have_key_events -->
       <div
-        class="item"
-        class:selected={globalIdx === completionIndex}
+        class={["item", { selected: globalIdx === completionIndex }]}
         onmouseenter={() => onselectcompletion(globalIdx)}
         onclick={() => { onselectcompletion(globalIdx); onapplycompletion(); }}
         role="option"
+        tabindex="-1"
         aria-selected={globalIdx === completionIndex}
       >
-        <span class="item-name completion-path" class:is-dir={comp.endsWith('/')}>{comp}</span>
+        <span class={["item-name completion-path", { "is-dir": comp.endsWith("/") }]}>{comp}</span>
         <div class="item-right">
           {#if allCompletions.length > MAX_COMPLETIONS}
             <span class="completion-count">{globalIdx + 1}/{allCompletions.length}</span>
@@ -54,6 +56,9 @@
   }
 
   .item.selected { background: var(--color-surface, #313244); }
+
+  /* A click focuses the row; .selected already marks the current one. */
+  .item:focus { outline: none; }
 
   .item-name {
     font-size: var(--font-size, 14px);
