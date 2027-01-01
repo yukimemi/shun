@@ -10,11 +10,12 @@ alias = "check"
 # `src-tauri/Cargo.toml`) and fails every time. `clear = true` drops the
 # inherited command/args so this task is purely the dependency chain below.
 clear = true
-description = "Run fmt + clippy + Rust tests + frontend tests + lock-check"
+description = "Run fmt + clippy + Rust tests + frontend check + frontend tests + lock-check"
 dependencies = [
     "fmt-check",
     "clippy",
     "test",
+    "check-frontend",
     "test-frontend",
     "lock-check",
 ]
@@ -42,6 +43,11 @@ description = "Rust unit tests (src-tauri/)"
 cwd = "src-tauri"
 command = "cargo"
 args = ["test", "--locked"]
+
+[tasks.check-frontend]
+description = "Type-check the frontend (svelte-check)"
+command = "npm"
+args = ["run", "check"]
 
 [tasks.test-frontend]
 description = "Frontend tests (Vitest)"

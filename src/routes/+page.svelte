@@ -27,8 +27,9 @@
   // migemo インスタンス（lazy load）
   let migemoInstance = $state(/** @type {import("jsmigemo").Migemo | null} */ (null));
 
-  let WINDOW_WIDTH = $state(620);
-  let currentWidth = WINDOW_WIDTH; // ユーザーが手動リサイズした幅を追跡（$state 不可: reactive loop になる）
+  const DEFAULT_WINDOW_WIDTH = 620;
+  let WINDOW_WIDTH = $state(DEFAULT_WINDOW_WIDTH);
+  let currentWidth = DEFAULT_WINDOW_WIDTH; // ユーザーが手動リサイズした幅を追跡（$state 不可: reactive loop になる）
   let PREVIEW_WIDTH = $state(400);
   let MAX_PREVIEW_LINES = $state(500);
   const DRAG_HANDLE_HEIGHT = 16;
@@ -1069,8 +1070,8 @@
 <svelte:window onkeydown={onKeydown} />
 
 <main>
-  <div class="launcher" class:preview-open={previewVisible}>
-    <div class="drag-handle" onmousedown={() => win.startDragging()}>
+  <div class={["launcher", { "preview-open": previewVisible }]}>
+    <div class="drag-handle" role="presentation" onmousedown={() => win.startDragging()}>
       <span class="drag-grip">⠿</span>
     </div>
     {#if mode === "search"}
@@ -1086,7 +1087,7 @@
           placeholder={updateVersion ? `Update available: v${updateVersion} — /update` : "Type to search..."}
           bind:value={query}
           bind:this={inputEl}
-          use:focusInput
+          {@attach focusInput}
           autocomplete="off"
           spellcheck="false"
         />
